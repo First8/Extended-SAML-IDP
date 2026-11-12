@@ -61,7 +61,8 @@ public class SamlDecrypter {
         }
     }
 
-    private static XMLEventReader getXmlEventReader(byte[] decryptedAttribute) throws XMLStreamException {
+    // Package-private so the XXE-hardening can be exercised directly by a unit test.
+    static XMLEventReader getXmlEventReader(byte[] decryptedAttribute) throws XMLStreamException {
         ByteArrayInputStream inputStream = new ByteArrayInputStream(decryptedAttribute);
         XMLInputFactory inputFactory = XMLInputFactory.newInstance();
         return inputFactory.createXMLEventReader(inputStream);
