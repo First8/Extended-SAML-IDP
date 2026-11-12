@@ -17,7 +17,6 @@ keycloak
     .then((authenticated) => {
         if (authenticated) {
             accessToken = keycloak.token;
-            localStorage.setItem('accessToken', keycloak.token);
             var selectedrealm = localStorage.getItem('selectedRealm');
             //get flow from KEY
             const selectElement_postLoginFlow = document.getElementById('postLoginFlow');
