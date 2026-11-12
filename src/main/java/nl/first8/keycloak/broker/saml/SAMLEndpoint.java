@@ -17,6 +17,7 @@ import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import javax.xml.crypto.dsig.XMLSignature;
+import javax.xml.datatype.XMLGregorianCalendar;
 import javax.xml.namespace.QName;
 
 import jakarta.ws.rs.Consumes;
@@ -1037,6 +1038,17 @@ public class SAMLEndpoint {
                             // 4) Assertion > Subject > Confirmation > SubjectConfirmationData > InResponseTo does not match request ID
                             if (!subjectConfirmationDataInResponseToValue.equals(expectedRequestId)) {
                                 logger.error("Response Validation Error: received SubjectConfirmationData InResponseTo attribute does not match the expected request ID");
+                                return false;
+                            }
+                        }
+
+                        // 5) Assertion > Subject > Confirmation > SubjectConfirmationData > NotOnOrAfter must not have passed (CVE-2026-1190).
+                        XMLGregorianCalendar notOnOrAfter = subjectConfirmationDataElement.getNotOnOrAfter();
+                        if (notOnOrAfter != null) {
+                            long allowedClockSkewMillis = Math.max(0, config.getAllowedClockSkew()) * 1000L;
+                            long expiresAtMillis = notOnOrAfter.toGregorianCalendar().getTimeInMillis() + allowedClockSkewMillis;
+                            if (System.currentTimeMillis() >= expiresAtMillis) {
+                                logger.error("Response Validation Error: SubjectConfirmationData NotOnOrAfter has passed");
                                 return false;
                             }
                         }
