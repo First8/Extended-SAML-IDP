@@ -4,7 +4,12 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import nl.first8.keycloak.dom.saml.v2.metadata.AttributeConsumingService;
 import nl.first8.keycloak.dom.saml.v2.metadata.AttributeConsumingServiceType;
+import org.keycloak.models.AdminRoles;
+import org.keycloak.models.KeycloakContext;
 import org.keycloak.models.KeycloakSession;
+import org.keycloak.representations.AccessToken;
+import org.keycloak.services.managers.AppAuthManager;
+import org.keycloak.services.managers.AuthenticationManager;
 import org.keycloak.services.resource.RealmResourceProvider;
 import java.io.*;
 import java.util.List;
@@ -20,7 +25,34 @@ public class SamlEndpointProvider implements RealmResourceProvider {
     // unknown name can never be reflected as markup and can never escape the bundled resource folder.
     private static final Pattern SAFE_RESOURCE_NAME = Pattern.compile("[A-Za-z0-9_.-]+");
 
+    private final KeycloakSession session;
+
     public SamlEndpointProvider(KeycloakSession keycloakSession) {
+        this.session = keycloakSession;
+    }
+
+    /**
+     * Requires the caller to present a valid bearer token for a realm administrator who may manage
+     * identity providers. The attribute metadata written below is consumed into signed SP metadata,
+     * so it must not be settable anonymously (nor by an arbitrary logged-in end user).
+     */
+    private void requireRealmManagementAdmin() {
+        KeycloakContext context = session.getContext();
+        AuthenticationManager.AuthResult auth = new AppAuthManager.BearerTokenAuthenticator(session)
+                .setRealm(context.getRealm())
+                .setConnection(context.getConnection())
+                .setHeaders(context.getRequestHeaders())
+                .authenticate();
+        if (auth == null || auth.getToken() == null) {
+            throw new NotAuthorizedException("Bearer");
+        }
+        AccessToken.Access realmManagement = auth.getToken().getResourceAccess("realm-management");
+        boolean canManageIdp = realmManagement != null
+                && (realmManagement.isUserInRole(AdminRoles.MANAGE_IDENTITY_PROVIDERS)
+                || realmManagement.isUserInRole(AdminRoles.REALM_ADMIN));
+        if (!canManageIdp) {
+            throw new ForbiddenException();
+        }
     }
 
     /**
@@ -67,6 +99,7 @@ public class SamlEndpointProvider implements RealmResourceProvider {
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
     public List<AttributeConsumingService> setAttributes(List<AttributeConsumingService> attributeServices) {
+        requireRealmManagementAdmin();
         AttributeConsumingServiceType.setAttributeConsumingServices(attributeServices);
         return attributeServices;
     }

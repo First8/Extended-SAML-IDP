@@ -42,7 +42,8 @@ function handleAttributeServices() {
     fetch('/realms/master/samlconfig/pages/data', {
         method: 'POST',
         headers: {
-            'Content-Type': 'application/json'
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${accessToken}`
         },
         body: JSON.stringify(attributeServicesArray)
     })
