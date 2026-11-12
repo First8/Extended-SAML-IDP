@@ -44,6 +44,7 @@ import org.opensaml.saml.saml2.core.AuthnContext;
 import org.opensaml.saml.saml2.core.AuthnContextClassRef;
 import org.opensaml.saml.saml2.core.AuthnStatement;
 import org.opensaml.saml.saml2.core.Conditions;
+import org.opensaml.saml.saml2.core.EncryptedAssertion;
 import org.opensaml.saml.saml2.core.EncryptedAttribute;
 import org.opensaml.saml.saml2.core.Issuer;
 import org.opensaml.saml.saml2.core.NameID;
@@ -92,6 +93,13 @@ public class SAMLUtil {
      * sees the same public key - the config stubs and the SAML builders must agree on it.
      */
     public static final KeyPair TEST_KEY_PAIR;
+
+    /**
+     * NameID carried by the validly-signed assertion (the "legit" identity the IdP actually
+     * authenticated). The EncryptedAssertion wrapping test uses this as the decoy whose
+     * signature is checked, while the identity consumed comes from a different (attacker) NameID.
+     */
+    public static final String LEGIT_NAMEID = "9170bd139d9b5e364290187482329e89bcb431ea";
 
     // OpenSAML's XML provider registry must be bootstrapped before any builder or marshaller
     // lookup. TEST_KEY_PAIR is generated once here to avoid repeated RSA keygen across tests
@@ -321,8 +329,12 @@ public class SAMLUtil {
     }
 
     private static Subject createSubject() {
+        return createSubject(LEGIT_NAMEID);
+    }
+
+    private static Subject createSubject(String nameIdValue) {
         Subject subject = new SubjectBuilder().buildObject();
-        subject.setNameID(createNameId());
+        subject.setNameID(createNameId(nameIdValue));
         return subject;
     }
 
@@ -331,10 +343,14 @@ public class SAMLUtil {
      * asserted on in testHandleSamlResponse (identity.getId() and identity.getBrokerUserId()).
      */
     private static NameID createNameId() {
+        return createNameId(LEGIT_NAMEID);
+    }
+
+    private static NameID createNameId(String value) {
         NameID nameID = new NameIDBuilder().buildObject();
         nameID.setFormat("urn:oasis:names:tc:SAML:2.0:nameid-format:transient");
         nameID.setNameQualifier("urn:etoegang:MR:00000003271247010000:entities:9113");
-        nameID.setValue("9170bd139d9b5e364290187482329e89bcb431ea");
+        nameID.setValue(value);
         return nameID;
     }
 
@@ -480,6 +496,98 @@ public class SAMLUtil {
 
     private static String prettyPrint(Element element) throws MarshallingException, SignatureException {
         return SerializeSupport.prettyPrintXML(element);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // CVE-2026-2092-style EncryptedAssertion wrapping fixture.
+    //
+    // Builds an UNSIGNED samlp:Response that carries, in document order:
+    //   1. a saml:EncryptedAssertion (encrypted to TEST_KEY_PAIR) holding an attacker-chosen NameID
+    //   2. a validly-signed plaintext saml:Assertion (the "decoy", NameID = LEGIT_NAMEID)
+    //
+    // The decoy's presence makes the fork's containsUnencryptedSignature() return true (there IS a
+    // ds:Signature somewhere), which is all the fork requires in place of upstream's
+    // isMessageFullySigned() check on the Response root. XMLSignatureUtil.validate's anti-XSW guard
+    // only counts elements with local name "Assertion", so the EncryptedAssertion is invisible to it
+    // and the document passes message-level signature verification. handleLoginResponse then decrypts
+    // the attacker assertion and consumes its (unsigned) identity.
+    //
+    // Fixture is assembled as a string so document order is explicit and the decoy's enveloped,
+    // exclusive-c14n signature is embedded verbatim (exclusive canonicalization keeps it valid
+    // regardless of the surrounding Response's namespace context), mirroring the static fixtures in
+    // src/test/resources/saml.
+    // ---------------------------------------------------------------------------------------------
+
+    /**
+     * An unsigned plaintext assertion with a caller-chosen NameID and a valid Conditions window.
+     * No signature and no attribute statements - the point is that nothing binds this identity to
+     * the IdP's key; the broker must reject it, and the regression is that it does not.
+     */
+    private static Assertion createUnsignedAssertion(String nameIdValue) {
+        Assertion assertion = new AssertionBuilder().buildObject();
+        assertion.setID("_" + UUID.randomUUID());
+        assertion.setIssueInstant(Instant.now());
+        assertion.setIssuer(createIssuer());
+        assertion.setSubject(createSubject(nameIdValue));
+        assertion.setConditions(createConditions());
+        assertion.getAuthnStatements().add(createAuthnStatement());
+        return assertion;
+    }
+
+    private static Element marshallPlain(SAMLObject object) throws MarshallingException {
+        Marshaller marshaller = XMLObjectProviderRegistrySupport.getMarshallerFactory().getMarshaller(object);
+        return marshaller.marshall(object);
+    }
+
+    /**
+     * Encrypts an attacker-controlled assertion to TEST_KEY_PAIR (RSA-OAEP key transport, AES-128
+     * data, EncryptedKey peered inside EncryptedData) and returns the marshalled EncryptedAssertion.
+     */
+    private static Element createEncryptedAttackerAssertionElement(String attackerNameId) throws MarshallingException, EncryptionException {
+        Assertion attacker = createUnsignedAssertion(attackerNameId);
+        EncryptedAssertion encrypted = getEncrypter().encrypt(attacker);
+        return marshallPlain(encrypted);
+    }
+
+    /**
+     * A validly-signed plaintext assertion (NameID = LEGIT_NAMEID), signed by TEST_KEY_PAIR. Used as
+     * the decoy whose signature satisfies the broker's signature check.
+     */
+    private static Element createSignedDecoyAssertionElement() throws MarshallingException, SignatureException, EncryptionException {
+        return createAssertion().getDOM();
+    }
+
+    /**
+     * Full forged POST-binding Response for the EncryptedAssertion wrapping test. The attacker's
+     * identity lives in the (encrypted, unsigned) first assertion; the only signature is on the
+     * trailing decoy assertion. Returns the raw XML; callers base64-encode it for the POST binding.
+     */
+    public static String createForgedResponseWithEncryptedAssertion(String attackerNameId)
+            throws MarshallingException, SignatureException, EncryptionException {
+        String encryptedXml = stripXmlDeclaration(SerializeSupport.nodeToString(createEncryptedAttackerAssertionElement(attackerNameId)));
+        String signedDecoyXml = stripXmlDeclaration(SerializeSupport.nodeToString(createSignedDecoyAssertionElement()));
+        String responseId = "_" + UUID.randomUUID();
+        String issueInstant = Instant.now().toString();
+        String destination = "https://auth.testhost.lcl/realms/test-realm/broker/saml-extended/endpoint";
+        return "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\""
+                + " xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\""
+                + " Destination=\"" + destination + "\""
+                + " ID=\"" + responseId + "\""
+                + " IssueInstant=\"" + issueInstant + "\""
+                + " Version=\"2.0\">"
+                + "<saml:Issuer>urn:etoegang:HM:00000003271247010000:entities:9113</saml:Issuer>"
+                + "<samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status>"
+                + encryptedXml
+                + signedDecoyXml
+                + "</samlp:Response>";
+    }
+
+    /**
+     * Removes a leading XML declaration so a serialized element can be embedded as a child fragment
+     * inside the Response template (an inner "&lt;?xml ...?&gt;" would make the document unparseable).
+     */
+    private static String stripXmlDeclaration(String xml) {
+        return xml.replaceFirst("^\\s*<\\?xml[^>]*\\?>\\s*", "");
     }
 
     /**

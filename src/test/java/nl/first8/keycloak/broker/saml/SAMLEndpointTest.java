@@ -7,13 +7,19 @@ import java.lang.reflect.Field;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.NoSuchAlgorithmException;
 import java.security.cert.CertificateException;
+import java.util.Base64;
+import java.util.List;
 import java.util.stream.Stream;
 import nl.first8.keycloak.dom.saml.v2.protocol.ResponseType;
 import nl.first8.keycloak.saml.SAMLRequestParser;
 import nl.first8.saml.util.SAMLUtil;
 import org.bouncycastle.operator.OperatorCreationException;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.junit.jupiter.api.AfterEach;
@@ -35,6 +41,7 @@ import org.keycloak.models.KeycloakTransactionManager;
 import org.keycloak.models.KeycloakUriInfo;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.RealmProvider;
+import org.keycloak.protocol.saml.SAMLDecryptionKeysLocator;
 import org.keycloak.saml.processing.core.saml.v2.common.SAMLDocumentHolder;
 import org.keycloak.saml.validators.ConditionsValidator;
 import org.keycloak.saml.validators.DestinationValidator;
@@ -210,6 +217,166 @@ class SAMLEndpointTest {
         assertEquals(Response.Status.Family.CLIENT_ERROR, response.getStatusInfo().getFamily());
         verify(event).error(Errors.INVALID_SIGNATURE);
         verify(loginFormsProvider).setError(eq(Messages.INVALID_REQUESTER), any(Object[].class));
+    }
+
+    /**
+     * EncryptedAssertion wrapping (CVE-2026-2092-class) driven through the FULL postBinding entry
+     * point: postBinding -> execute -> basicChecks -> handleSamlResponse (message signature check)
+     * -> handleLoginResponse. This answers the vendor's challenge directly - it does not skip
+     * handleSamlResponse the way the plaintext-XSW test above does.
+     *
+     * The forged Response is UNSIGNED at the root and contains:
+     *   - an EncryptedAssertion (first) carrying an attacker-chosen NameID, and
+     *   - a validly-signed plaintext decoy assertion (second, NameID = LEGIT_NAMEID).
+     *
+     * The fork's PostBinding.verifySignature does not short-circuit (a ds:Signature is present on
+     * the decoy), so it runs full document-signature validation; XMLSignatureUtil.validate's anti-XSW
+     * guard only counts "Assertion" elements and never sees the EncryptedAssertion, so validation
+     * passes. handleLoginResponse then decrypts the attacker assertion (whose decrypted form is
+     * unsigned) and, because the fork uses containsUnencryptedSignature() instead of upstream's
+     * isMessageFullySigned(), accepts it. Result: authentication as the attacker-chosen identity.
+     *
+     * Only the realm decryption key lookup is stubbed (to the fixture key that the EncryptedAssertion
+     * was encrypted to) and ConditionsValidator is mocked to pass, exactly as in the happy-path tests.
+     * The signature cryptography itself is real - see the untrusted-key negative control below.
+     *
+     * Secure contract: the forged, root-unsigned Response must be REJECTED and no identity must be
+     * authenticated. This FAILS on the vulnerable code (the attacker identity is authenticated) and
+     * PASSES once the message is required to be fully signed.
+     */
+    @Test
+    public void testHandleSamlResponse_encryptedAssertionWrappingIsRejected() throws Exception {
+        String attackerNameId = "ATTACKER-CONTROLLED-99999999";
+        String forgedXml = SAMLUtil.createForgedResponseWithEncryptedAssertion(attackerNameId);
+
+        KeycloakSession session = getMockKeycloakSession();
+        SAMLIdentityProviderConfig config = getMockConfigForEncryptedWrapping(false, true);
+        UserAuthenticationIdentityProvider.AuthenticationCallback callback = getMockAuthenticationCallback();
+        DestinationValidator validator = getMockDestinationValidator();
+
+        SAMLEndpoint endpoint = new SAMLEndpoint(session, mock(SAMLIdentityProvider.class), config, callback, validator);
+        injectContextFields(endpoint, session);
+
+        Response response;
+        try (MockedConstruction<SAMLDecryptionKeysLocator> keys = mockConstruction(SAMLDecryptionKeysLocator.class,
+                        (loc, ctx) -> when(loc.getKeys(any())).thenReturn(List.of(SAMLUtil.TEST_KEY_PAIR.getPrivate())));
+             MockedConstruction<ConditionsValidator> conditions = mockConstruction(ConditionsValidator.class,
+                        (validatorMock, ctx) -> when(validatorMock.isValid()).thenReturn(true))) {
+            response = endpoint.postBinding(null, base64(forgedXml), null, "relayState");
+        }
+
+        // A root-unsigned Response whose only signature is on a decoy assertion must never log anyone in.
+        verify(callback, never()).authenticated(any(BrokeredIdentityContext.class));
+        assertEquals(Response.Status.Family.CLIENT_ERROR, response.getStatusInfo().getFamily());
+    }
+
+    /**
+     * Negative control (mitigating config): the identical forged Response is rejected when
+     * wantAssertionsSigned=true, because the assertion-level gate then requires the consumed
+     * assertion itself to be signed. Shows the bypass depends on the (default) wantAssertionsSigned=false.
+     */
+    @Test
+    public void testHandleSamlResponse_encryptedAssertionWrappingRejectedWhenWantAssertionsSigned() throws Exception {
+        String forgedXml = SAMLUtil.createForgedResponseWithEncryptedAssertion("ATTACKER-CONTROLLED-99999999");
+
+        KeycloakSession session = getMockKeycloakSession();
+        SAMLIdentityProviderConfig config = getMockConfigForEncryptedWrapping(true, true);
+        UserAuthenticationIdentityProvider.AuthenticationCallback callback = getMockAuthenticationCallback();
+        DestinationValidator validator = getMockDestinationValidator();
+
+        SAMLEndpoint endpoint = new SAMLEndpoint(session, mock(SAMLIdentityProvider.class), config, callback, validator);
+        injectContextFields(endpoint, session);
+
+        Response response;
+        try (MockedConstruction<SAMLDecryptionKeysLocator> keys = mockConstruction(SAMLDecryptionKeysLocator.class,
+                        (loc, ctx) -> when(loc.getKeys(any())).thenReturn(List.of(SAMLUtil.TEST_KEY_PAIR.getPrivate())));
+             MockedConstruction<ConditionsValidator> conditions = mockConstruction(ConditionsValidator.class,
+                        (validatorMock, ctx) -> when(validatorMock.isValid()).thenReturn(true))) {
+            response = endpoint.postBinding(null, base64(forgedXml), null, "relayState");
+        }
+
+        verify(callback, never()).authenticated(any(BrokeredIdentityContext.class));
+        assertEquals(Response.Status.Family.CLIENT_ERROR, response.getStatusInfo().getFamily());
+    }
+
+    /**
+     * Negative control (real crypto): the identical forged Response is rejected when the decoy's
+     * signature is checked against a signing cert for a DIFFERENT key. This proves the message-level
+     * signature validation genuinely runs in the positive test (it is not stubbed away) and that the
+     * attack still needs one assertion that validates under a trusted IdP key.
+     */
+    @Test
+    public void testHandleSamlResponse_encryptedAssertionWrappingRejectedWhenDecoySignatureUntrusted() throws Exception {
+        String forgedXml = SAMLUtil.createForgedResponseWithEncryptedAssertion("ATTACKER-CONTROLLED-99999999");
+
+        KeycloakSession session = getMockKeycloakSession();
+        SAMLIdentityProviderConfig config = getMockConfigForEncryptedWrapping(false, false);
+        UserAuthenticationIdentityProvider.AuthenticationCallback callback = getMockAuthenticationCallback();
+        DestinationValidator validator = getMockDestinationValidator();
+
+        SAMLEndpoint endpoint = new SAMLEndpoint(session, mock(SAMLIdentityProvider.class), config, callback, validator);
+        injectContextFields(endpoint, session);
+
+        Response response;
+        try (MockedConstruction<SAMLDecryptionKeysLocator> keys = mockConstruction(SAMLDecryptionKeysLocator.class,
+                        (loc, ctx) -> when(loc.getKeys(any())).thenReturn(List.of(SAMLUtil.TEST_KEY_PAIR.getPrivate())));
+             MockedConstruction<ConditionsValidator> conditions = mockConstruction(ConditionsValidator.class,
+                        (validatorMock, ctx) -> when(validatorMock.isValid()).thenReturn(true))) {
+            response = endpoint.postBinding(null, base64(forgedXml), null, "relayState");
+        }
+
+        verify(callback, never()).authenticated(any(BrokeredIdentityContext.class));
+        assertEquals(Response.Status.Family.CLIENT_ERROR, response.getStatusInfo().getFamily());
+    }
+
+    private static String base64(String xml) {
+        return Base64.getEncoder().encodeToString(xml.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Injects the @Context-injected clientConnection and session fields that a real container would
+     * populate; the postBinding entry path reads them (EventBuilder, SSL check, logging).
+     */
+    private void injectContextFields(SAMLEndpoint endpoint, KeycloakSession session) throws IllegalAccessException {
+        for (Field field : endpoint.getClass().getDeclaredFields()) {
+            if (field.getName().equals("clientConnection")) {
+                field.setAccessible(true);
+                field.set(endpoint, getMockClientConnection());
+            } else if (field.getName().equals("session")) {
+                field.setAccessible(true);
+                field.set(endpoint, session);
+            }
+        }
+    }
+
+    /**
+     * Config for the EncryptedAssertion wrapping tests. validateSignature is always on (the realistic
+     * DigiD/eHerkenning setting). wantAssertionsSigned toggles the mitigating assertion-level gate.
+     * trustCorrectKey chooses whether the trusted signing cert matches the key that signed the decoy.
+     */
+    private SAMLIdentityProviderConfig getMockConfigForEncryptedWrapping(boolean wantAssertionsSigned, boolean trustCorrectKey)
+            throws OperatorCreationException, CertificateException {
+        SAMLIdentityProviderConfig config = mock(SAMLIdentityProviderConfig.class);
+        when(config.getAlias()).thenReturn("saml-extended");
+        when(config.isValidateSignature()).thenReturn(true);
+        when(config.isWantAssertionsSigned()).thenReturn(wantAssertionsSigned);
+        when(config.getAllowedClockSkew()).thenReturn(15);
+        when(config.isEnabled()).thenReturn(true);
+        String signingCert = trustCorrectKey
+                ? SAMLUtil.getCorrectPublicKeyCertificateAsBase64()
+                : SAMLUtil.createSelfSignedCertificateAsBase64(freshUnrelatedKeyPair());
+        when(config.getSigningCertificates()).thenReturn(new String[]{signingCert});
+        return config;
+    }
+
+    private static KeyPair freshUnrelatedKeyPair() {
+        try {
+            KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+            kpg.initialize(2048);
+            return kpg.generateKeyPair();
+        } catch (NoSuchAlgorithmException e) {
+            throw new RuntimeException(e); // RSA is always available
+        }
     }
 
     /**
