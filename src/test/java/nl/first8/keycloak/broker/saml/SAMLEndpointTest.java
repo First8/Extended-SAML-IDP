@@ -12,13 +12,22 @@ import java.security.KeyPairGenerator;
 import java.security.NoSuchAlgorithmException;
 import java.security.cert.CertificateException;
 import java.util.Base64;
+import java.util.Calendar;
+import java.util.GregorianCalendar;
 import java.util.List;
 import java.util.stream.Stream;
+import javax.xml.datatype.DatatypeFactory;
+import javax.xml.datatype.XMLGregorianCalendar;
+import nl.first8.keycloak.dom.saml.v2.assertion.AssertionType;
 import nl.first8.keycloak.dom.saml.v2.protocol.ResponseType;
 import nl.first8.keycloak.saml.SAMLRequestParser;
 import nl.first8.saml.util.SAMLUtil;
 import org.bouncycastle.operator.OperatorCreationException;
+import org.keycloak.dom.saml.v2.assertion.SubjectConfirmationDataType;
+import org.keycloak.dom.saml.v2.assertion.SubjectConfirmationType;
+import org.keycloak.dom.saml.v2.assertion.SubjectType;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -327,6 +336,67 @@ class SAMLEndpointTest {
 
         verify(callback, never()).authenticated(any(BrokeredIdentityContext.class));
         assertEquals(Response.Status.Family.CLIENT_ERROR, response.getStatusInfo().getFamily());
+    }
+
+    /**
+     * CVE-2026-1190: the SubjectConfirmationData NotOnOrAfter is a hard expiry on how long a
+     * captured assertion may be replayed. The fork validated the InResponseTo inside
+     * SubjectConfirmationData but never its NotOnOrAfter, so an expired confirmation was accepted.
+     * This test feeds an otherwise-valid response whose SubjectConfirmationData expired an hour ago;
+     * it FAILS on the vulnerable code (validation returns true) and PASSES once NotOnOrAfter is
+     * enforced.
+     */
+    @Test
+    public void validateInResponseTo_rejectsExpiredSubjectConfirmationData() throws Exception {
+        KeycloakSession session = getMockKeycloakSession();
+        SAMLEndpoint endpoint = new SAMLEndpoint(session, mock(SAMLIdentityProvider.class), getMockConfig(),
+                getMockAuthenticationCallback(), getMockDestinationValidator());
+        String requestId = "REQ-abc-123";
+        ResponseType response = responseWithSubjectConfirmationData(requestId, minutesFromNow(-60));
+
+        assertFalse(endpoint.validateInResponseToAttribute(response, requestId),
+                "An expired SubjectConfirmationData NotOnOrAfter must fail validation");
+    }
+
+    /**
+     * Control for the above: an unexpired SubjectConfirmationData (and matching InResponseTo) must
+     * still pass, so the NotOnOrAfter check does not break legitimate logins.
+     */
+    @Test
+    public void validateInResponseTo_acceptsFreshSubjectConfirmationData() throws Exception {
+        KeycloakSession session = getMockKeycloakSession();
+        SAMLEndpoint endpoint = new SAMLEndpoint(session, mock(SAMLIdentityProvider.class), getMockConfig(),
+                getMockAuthenticationCallback(), getMockDestinationValidator());
+        String requestId = "REQ-abc-123";
+        ResponseType response = responseWithSubjectConfirmationData(requestId, minutesFromNow(60));
+
+        assertTrue(endpoint.validateInResponseToAttribute(response, requestId),
+                "A fresh SubjectConfirmationData must still pass validation");
+    }
+
+    private static ResponseType responseWithSubjectConfirmationData(String inResponseTo, XMLGregorianCalendar notOnOrAfter)
+            throws Exception {
+        XMLGregorianCalendar now = DatatypeFactory.newInstance().newXMLGregorianCalendar(new GregorianCalendar());
+        ResponseType response = new ResponseType("_response-id", now);
+        response.setInResponseTo(inResponseTo);
+
+        AssertionType assertion = new AssertionType("_assertion-id", now);
+        SubjectType subject = new SubjectType();
+        SubjectConfirmationType confirmation = new SubjectConfirmationType();
+        SubjectConfirmationDataType data = new SubjectConfirmationDataType();
+        data.setInResponseTo(inResponseTo);
+        data.setNotOnOrAfter(notOnOrAfter);
+        confirmation.setSubjectConfirmationData(data);
+        subject.addConfirmation(confirmation);
+        assertion.setSubject(subject);
+        response.addAssertion(new ResponseType.RTChoiceType(assertion));
+        return response;
+    }
+
+    private static XMLGregorianCalendar minutesFromNow(int minutes) throws Exception {
+        GregorianCalendar calendar = new GregorianCalendar();
+        calendar.add(Calendar.MINUTE, minutes);
+        return DatatypeFactory.newInstance().newXMLGregorianCalendar(calendar);
     }
 
     private static String base64(String xml) {
