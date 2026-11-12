@@ -238,6 +238,16 @@ public class SAMLEndpoint {
 
         protected abstract boolean containsUnencryptedSignature(SAMLDocumentHolder documentHolder);
 
+        /**
+         * Whether the message itself (not merely some element inside it) carries a signature that
+         * binds the whole document. Used to decide, when the consumed assertion is not individually
+         * signed, that the response is nonetheless signed as a whole. Mirrors upstream Keycloak and
+         * replaces the weaker containsUnencryptedSignature() check, which was satisfied by any
+         * ds:Signature anywhere in the document (e.g. on a decoy assertion next to an
+         * EncryptedAssertion) - the root cause of CVE-2026-2092.
+         */
+        protected abstract boolean isMessageFullySigned(SAMLDocumentHolder documentHolder);
+
         protected abstract void verifySignature(String key, SAMLDocumentHolder documentHolder) throws VerificationException;
 
         protected abstract SAMLDocumentHolder extractRequestDocument(String samlRequest);
@@ -501,7 +511,7 @@ public class SAMLEndpoint {
                 boolean signed = AssertionUtil.isSignedElement(assertionElement);
                 final boolean assertionSignatureNotExistsWhenRequired = config.isWantAssertionsSigned() && !signed;
                 final boolean signatureNotValid = signed && config.isValidateSignature() && !AssertionUtil.isSignatureValid(assertionElement, getIDPKeyLocator());
-                final boolean hasNoSignatureWhenRequired = !signed && config.isValidateSignature() && !containsUnencryptedSignature(holder);
+                final boolean hasNoSignatureWhenRequired = !signed && config.isValidateSignature() && !isMessageFullySigned(holder);
 
                 if (assertionSignatureNotExistsWhenRequired || signatureNotValid || hasNoSignatureWhenRequired) {
                     logger.error("validation failed");
@@ -811,6 +821,13 @@ public class SAMLEndpoint {
         }
 
         @Override
+        protected boolean isMessageFullySigned(SAMLDocumentHolder documentHolder) {
+            // The document root (the Response) must itself be signed - a signature on some child
+            // element (such as a decoy assertion) is not enough. Mirrors upstream Keycloak.
+            return AssertionUtil.isSignedElement(documentHolder.getSamlDocument().getDocumentElement());
+        }
+
+        @Override
         protected void verifySignature(String key, SAMLDocumentHolder documentHolder) throws VerificationException {
             if ((!containsUnencryptedSignature(documentHolder)) && (documentHolder.getSamlObject() instanceof ResponseType responseType)) {
                 List<ResponseType.RTChoiceType> assertions = responseType.getAssertions();
@@ -870,6 +887,13 @@ public class SAMLEndpoint {
             String algorithm = encodedParams.getFirst(GeneralConstants.SAML_SIG_ALG_REQUEST_KEY);
             String signature = encodedParams.getFirst(GeneralConstants.SAML_SIGNATURE_REQUEST_KEY);
             return algorithm != null && signature != null;
+        }
+
+        @Override
+        protected boolean isMessageFullySigned(SAMLDocumentHolder documentHolder) {
+            // For the redirect binding the signature is over the whole query string, so a present
+            // SigAlg+Signature pair already covers the entire message. Mirrors upstream Keycloak.
+            return containsUnencryptedSignature(documentHolder);
         }
 
         @Override
