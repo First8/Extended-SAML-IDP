@@ -9,14 +9,29 @@ import org.keycloak.services.resource.RealmResourceProvider;
 import java.io.*;
 import java.util.List;
 import java.util.logging.Logger;
+import java.util.regex.Pattern;
 
 
 
 public class SamlEndpointProvider implements RealmResourceProvider {
     private static final Logger logger = Logger.getLogger(SamlEndpointProvider.class.getName());
 
+    // Resource names come straight from the URL path. Restrict them to a safe character set so an
+    // unknown name can never be reflected as markup and can never escape the bundled resource folder.
+    private static final Pattern SAFE_RESOURCE_NAME = Pattern.compile("[A-Za-z0-9_.-]+");
 
     public SamlEndpointProvider(KeycloakSession keycloakSession) {
+    }
+
+    /**
+     * Rejects any resource name that is not a plain, single-segment file name. Invalid or unknown
+     * names produce a 404 that never echoes the supplied value, closing the reflected-XSS vector in
+     * the content endpoints below.
+     */
+    private static void requireSafeResourceName(String name) {
+        if (name == null || name.contains("..") || !SAFE_RESOURCE_NAME.matcher(name).matches()) {
+            throw new NotFoundException();
+        }
     }
 
     @Override
@@ -28,10 +43,11 @@ public class SamlEndpointProvider implements RealmResourceProvider {
     @Path("/pages/{pageName}")
     @Produces("text/html; charset=utf-8")
     public String getPageContent(@PathParam("pageName") String pageName) throws IOException {
+        requireSafeResourceName(pageName);
         String filePath = "saml-extended-frontend/pages/" + pageName + ".html";
         try (InputStream inputStream = getClass().getClassLoader().getResourceAsStream(filePath)) {
             if (inputStream == null) {
-                return "File not found: " + pageName;
+                throw new NotFoundException();
             }
 
             BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream));
@@ -60,6 +76,7 @@ public class SamlEndpointProvider implements RealmResourceProvider {
     @Path("images/{imageName}")
     @Produces("images/*")
     public Response getImage(@PathParam("imageName") String imageName) throws IOException {
+        requireSafeResourceName(imageName);
         String filePath = "saml-extended-frontend/images/" + imageName;
 
         try (InputStream inputStream = getClass().getClassLoader().getResourceAsStream(filePath)) {
@@ -74,7 +91,7 @@ public class SamlEndpointProvider implements RealmResourceProvider {
 
                 return Response.ok(imageData).build();
             } else {
-                return Response.status(Response.Status.NOT_FOUND).entity("File not found: " + imageName).build();
+                return Response.status(Response.Status.NOT_FOUND).build();
             }
         }
     }
@@ -83,11 +100,12 @@ public class SamlEndpointProvider implements RealmResourceProvider {
     @Produces("application/javascript; charset=utf-8")
 
     public String getJSContent(@PathParam("fileName") String fileName) throws IOException {
+        requireSafeResourceName(fileName);
         String filePath = "saml-extended-frontend/js/" + fileName + ".js";
 
         try (InputStream inputStream = getClass().getClassLoader().getResourceAsStream(filePath)) {
             if (inputStream == null) {
-                return "File not found: " + fileName;
+                throw new NotFoundException();
             }
 
             BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream));
