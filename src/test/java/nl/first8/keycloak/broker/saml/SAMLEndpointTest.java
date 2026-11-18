@@ -15,10 +15,10 @@ import java.util.Base64;
 import java.util.Calendar;
 import java.util.GregorianCalendar;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 import javax.xml.datatype.DatatypeFactory;
 import javax.xml.datatype.XMLGregorianCalendar;
-import nl.first8.keycloak.dom.saml.v2.assertion.AssertionType;
 import nl.first8.keycloak.dom.saml.v2.protocol.ResponseType;
 import nl.first8.keycloak.saml.SAMLRequestParser;
 import nl.first8.saml.util.SAMLUtil;
@@ -27,7 +27,6 @@ import org.keycloak.dom.saml.v2.assertion.SubjectConfirmationDataType;
 import org.keycloak.dom.saml.v2.assertion.SubjectConfirmationType;
 import org.keycloak.dom.saml.v2.assertion.SubjectType;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -51,6 +50,7 @@ import org.keycloak.models.KeycloakUriInfo;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.RealmProvider;
 import org.keycloak.protocol.saml.SAMLDecryptionKeysLocator;
+import org.keycloak.saml.common.constants.JBossSAMLURIConstants;
 import org.keycloak.saml.processing.core.saml.v2.common.SAMLDocumentHolder;
 import org.keycloak.saml.validators.ConditionsValidator;
 import org.keycloak.saml.validators.DestinationValidator;
@@ -338,59 +338,92 @@ class SAMLEndpointTest {
         assertEquals(Response.Status.Family.CLIENT_ERROR, response.getStatusInfo().getFamily());
     }
 
-    /**
-     * CVE-2026-1190: the SubjectConfirmationData NotOnOrAfter is a hard expiry on how long a
-     * captured assertion may be replayed. The fork validated the InResponseTo inside
-     * SubjectConfirmationData but never its NotOnOrAfter, so an expired confirmation was accepted.
-     * This test feeds an otherwise-valid response whose SubjectConfirmationData expired an hour ago;
-     * it FAILS on the vulnerable code (validation returns true) and PASSES once NotOnOrAfter is
-     * enforced.
+    /*
+     * CVE-2026-1190: the bearer SubjectConfirmationData (NotBefore, NotOnOrAfter, Recipient) must be
+     * validated, as Keycloak 26.6's SAMLEndpoint.validateSubjectConfirmationData does. Each test adds a
+     * SubjectConfirmation to the parsed object model of the signed login-response-valid.xml fixture (the
+     * signed DOM is untouched, so every other check still passes) and expects the response to be rejected.
+     * The mocked auth session carries no SAML_REQUEST_ID_BROKER note, i.e. these are IdP-initiated logins.
      */
-    @Test
-    public void validateInResponseTo_rejectsExpiredSubjectConfirmationData() throws Exception {
-        KeycloakSession session = getMockKeycloakSession();
-        SAMLEndpoint endpoint = new SAMLEndpoint(session, mock(SAMLIdentityProvider.class), getMockConfig(),
-                getMockAuthenticationCallback(), getMockDestinationValidator());
-        String requestId = "REQ-abc-123";
-        ResponseType response = responseWithSubjectConfirmationData(requestId, minutesFromNow(-60));
-
-        assertFalse(endpoint.validateInResponseToAttribute(response, requestId),
-                "An expired SubjectConfirmationData NotOnOrAfter must fail validation");
-    }
 
     /**
-     * Control for the above: an unexpired SubjectConfirmationData (and matching InResponseTo) must
-     * still pass, so the NotOnOrAfter check does not break legitimate logins.
+     * Without an expected request ID (IdP-initiated SSO), the expiry of the bearer confirmation must still be
+     * enforced - otherwise a captured assertion stays replayable indefinitely.
      */
     @Test
-    public void validateInResponseTo_acceptsFreshSubjectConfirmationData() throws Exception {
-        KeycloakSession session = getMockKeycloakSession();
-        SAMLEndpoint endpoint = new SAMLEndpoint(session, mock(SAMLIdentityProvider.class), getMockConfig(),
-                getMockAuthenticationCallback(), getMockDestinationValidator());
-        String requestId = "REQ-abc-123";
-        ResponseType response = responseWithSubjectConfirmationData(requestId, minutesFromNow(60));
-
-        assertTrue(endpoint.validateInResponseToAttribute(response, requestId),
-                "A fresh SubjectConfirmationData must still pass validation");
-    }
-
-    private static ResponseType responseWithSubjectConfirmationData(String inResponseTo, XMLGregorianCalendar notOnOrAfter)
-            throws Exception {
-        XMLGregorianCalendar now = DatatypeFactory.newInstance().newXMLGregorianCalendar(new GregorianCalendar());
-        ResponseType response = new ResponseType("_response-id", now);
-        response.setInResponseTo(inResponseTo);
-
-        AssertionType assertion = new AssertionType("_assertion-id", now);
-        SubjectType subject = new SubjectType();
-        SubjectConfirmationType confirmation = new SubjectConfirmationType();
+    public void testHandleLoginResponse_idpInitiated_rejectsExpiredBearerSubjectConfirmationData() throws Exception {
         SubjectConfirmationDataType data = new SubjectConfirmationDataType();
-        data.setInResponseTo(inResponseTo);
-        data.setNotOnOrAfter(notOnOrAfter);
+        data.setNotOnOrAfter(minutesFromNow(-60));
+
+        assertRejectedBySubjectConfirmation(getMockDestinationValidator(), bearerConfirmation(data));
+    }
+
+    @Test
+    public void testHandleLoginResponse_rejectsNotYetValidBearerSubjectConfirmationData() throws Exception {
+        SubjectConfirmationDataType data = new SubjectConfirmationDataType();
+        data.setNotBefore(minutesFromNow(60));
+        data.setNotOnOrAfter(minutesFromNow(65));
+
+        assertRejectedBySubjectConfirmation(getMockDestinationValidator(), bearerConfirmation(data));
+    }
+
+    /**
+     * An assertion confirmed for another SP's ACS URL must not be accepted here. Uses a real
+     * DestinationValidator, because the shared mock accepts every String pair.
+     */
+    @Test
+    public void testHandleLoginResponse_rejectsBearerSubjectConfirmationDataForOtherRecipient() throws Exception {
+        SubjectConfirmationDataType data = new SubjectConfirmationDataType();
+        data.setNotOnOrAfter(minutesFromNow(5));
+        data.setRecipient("https://other-sp.example/acs");
+
+        DestinationValidator destinationValidator = getMockDestinationValidator();
+        when(destinationValidator.validate(anyString(), anyString())).thenCallRealMethod();
+        when(destinationValidator.validate(any(URI.class), anyString())).thenCallRealMethod();
+
+        assertRejectedBySubjectConfirmation(destinationValidator, bearerConfirmation(data));
+    }
+
+    /**
+     * The bearer confirmation is the one that must be validated, not simply the first one listed.
+     */
+    @Test
+    public void testHandleLoginResponse_rejectsExpiredBearerSubjectConfirmationListedAfterAnotherMethod() throws Exception {
+        SubjectConfirmationType holderOfKey = new SubjectConfirmationType();
+        holderOfKey.setMethod("urn:oasis:names:tc:SAML:2.0:cm:holder-of-key");
+        holderOfKey.setSubjectConfirmationData(new SubjectConfirmationDataType());
+
+        SubjectConfirmationDataType expired = new SubjectConfirmationDataType();
+        expired.setNotOnOrAfter(minutesFromNow(-60));
+
+        assertRejectedBySubjectConfirmation(getMockDestinationValidator(), holderOfKey, bearerConfirmation(expired));
+    }
+
+    private void assertRejectedBySubjectConfirmation(DestinationValidator destinationValidator,
+                                                     SubjectConfirmationType... confirmations) throws Exception {
+        KeycloakSession session = getMockKeycloakSession();
+        UserAuthenticationIdentityProvider.AuthenticationCallback callback = getMockAuthenticationCallback();
+        EventBuilder event = mock(EventBuilder.class);
+
+        Response response = handleLoginResponse("saml/login-response-valid.xml", session, callback, event, destinationValidator,
+                responseType -> {
+                    SubjectType subject = responseType.getAssertions().get(0).getAssertion().getSubject();
+                    assertNotNull(subject, "Fixture assertion has no Subject");
+                    for (SubjectConfirmationType confirmation : confirmations) {
+                        subject.addConfirmation(confirmation);
+                    }
+                });
+
+        assertEquals(Response.Status.Family.CLIENT_ERROR, response.getStatusInfo().getFamily());
+        verify(callback, never()).authenticated(any(BrokeredIdentityContext.class));
+        verify(event).error(Errors.INVALID_SAML_RESPONSE);
+    }
+
+    private static SubjectConfirmationType bearerConfirmation(SubjectConfirmationDataType data) {
+        SubjectConfirmationType confirmation = new SubjectConfirmationType();
+        confirmation.setMethod(JBossSAMLURIConstants.SUBJECT_CONFIRMATION_BEARER.get());
         confirmation.setSubjectConfirmationData(data);
-        subject.addConfirmation(confirmation);
-        assertion.setSubject(subject);
-        response.addAssertion(new ResponseType.RTChoiceType(assertion));
-        return response;
+        return confirmation;
     }
 
     private static XMLGregorianCalendar minutesFromNow(int minutes) throws Exception {
@@ -457,6 +490,17 @@ class SAMLEndpointTest {
     private Response handleLoginResponse(String fixture, KeycloakSession session,
                                          UserAuthenticationIdentityProvider.AuthenticationCallback callback,
                                          EventBuilder event) throws Exception {
+        return handleLoginResponse(fixture, session, callback, event, getMockDestinationValidator(), responseType -> { });
+    }
+
+    /**
+     * As above, with a custom DestinationValidator and a hook to adjust the parsed ResponseType before it is
+     * handled. Changing the object model leaves the signed DOM (and thus the signature checks) untouched.
+     */
+    private Response handleLoginResponse(String fixture, KeycloakSession session,
+                                         UserAuthenticationIdentityProvider.AuthenticationCallback callback,
+                                         EventBuilder event, DestinationValidator destinationValidator,
+                                         Consumer<ResponseType> adjustResponse) throws Exception {
         byte[] xml;
         try (InputStream in = getClass().getClassLoader().getResourceAsStream(fixture)) {
             assertNotNull(in, "Missing fixture " + fixture);
@@ -465,9 +509,10 @@ class SAMLEndpointTest {
         SAMLDocumentHolder holder = SAMLRequestParser.parseResponseDocument(xml);
         assertNotNull(holder, "Could not parse fixture " + fixture);
         ResponseType responseType = (ResponseType) holder.getSamlObject();
+        adjustResponse.accept(responseType);
 
         SAMLEndpoint endpoint = new SAMLEndpoint(session, mock(SAMLIdentityProvider.class),
-                getMockConfigForLoginResponseFixtures(), callback, getMockDestinationValidator());
+                getMockConfigForLoginResponseFixtures(), callback, destinationValidator);
         // Normally set by Binding.execute(), which this direct call bypasses
         endpoint.event = event;
 
