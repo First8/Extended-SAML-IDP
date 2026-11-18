@@ -368,8 +368,8 @@ class SAMLEndpointTest {
     }
 
     /**
-     * An assertion confirmed for another SP's ACS URL must not be accepted here. Uses a real
-     * DestinationValidator, because the shared mock accepts every String pair.
+     * An assertion confirmed for another SP's ACS URL must not be accepted here. The shared mock accepts
+     * every String pair, so String comparisons (the Recipient check) go to a real DestinationValidator.
      */
     @Test
     public void testHandleLoginResponse_rejectsBearerSubjectConfirmationDataForOtherRecipient() throws Exception {
@@ -377,9 +377,10 @@ class SAMLEndpointTest {
         data.setNotOnOrAfter(minutesFromNow(5));
         data.setRecipient("https://other-sp.example/acs");
 
+        DestinationValidator realValidator = DestinationValidator.forProtocolMap(null);
         DestinationValidator destinationValidator = getMockDestinationValidator();
-        when(destinationValidator.validate(anyString(), anyString())).thenCallRealMethod();
-        when(destinationValidator.validate(any(URI.class), anyString())).thenCallRealMethod();
+        when(destinationValidator.validate(anyString(), anyString())).thenAnswer(invocation ->
+                realValidator.validate(invocation.<String>getArgument(0), invocation.<String>getArgument(1)));
 
         assertRejectedBySubjectConfirmation(destinationValidator, bearerConfirmation(data));
     }
