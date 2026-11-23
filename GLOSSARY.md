@@ -23,5 +23,5 @@ _Avoid_: realm admin, realm-management admin, local admin
 ## SAML metadata
 
 **Attribute metadata**:
-The attribute consuming services this server publishes in its signed SAML service provider metadata; currently one set shared by every realm.
+The attribute consuming services this server publishes in its signed SAML service provider metadata; currently one set shared by every realm and every identity provider.
 _Avoid_: attribute services, attributes, page data
