@@ -4,12 +4,14 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import nl.first8.keycloak.dom.saml.v2.metadata.AttributeConsumingService;
 import nl.first8.keycloak.dom.saml.v2.metadata.AttributeConsumingServiceType;
-import org.keycloak.models.AdminRoles;
+import org.keycloak.Config;
 import org.keycloak.models.KeycloakContext;
 import org.keycloak.models.KeycloakSession;
-import org.keycloak.representations.AccessToken;
+import org.keycloak.models.RealmModel;
 import org.keycloak.services.managers.AppAuthManager;
 import org.keycloak.services.managers.AuthenticationManager;
+import org.keycloak.services.resources.admin.AdminAuth;
+import org.keycloak.services.resources.admin.fgap.AdminPermissions;
 import org.keycloak.services.resource.RealmResourceProvider;
 import java.io.*;
 import java.util.List;
@@ -32,27 +34,34 @@ public class SamlEndpointProvider implements RealmResourceProvider {
     }
 
     /**
-     * Requires the caller to present a valid bearer token for a realm administrator who may manage
-     * identity providers. The attribute metadata written below is consumed into signed SP metadata,
-     * so it must not be settable anonymously (nor by an arbitrary logged-in end user).
+     * Requires the caller to be a master admin who may manage identity providers on the master
+     * realm. The attribute metadata written below is shared by every realm and is consumed into
+     * signed SP metadata, so only the master realm accepts writes, and only from such an admin.
+     *
+     * <ul>
+     *   <li>Any realm other than master: 404, before the token is looked at.</li>
+     *   <li>No valid bearer token (or its user session has ended): 401.</li>
+     *   <li>Otherwise Keycloak's own admin permission evaluator decides, exactly as for the admin
+     *       REST API: 403 without {@code manage-identity-providers} on master. The evaluator also
+     *       resolves the roles of lightweight access tokens from the user session.</li>
+     * </ul>
      */
-    private void requireRealmManagementAdmin() {
+    private void requireMasterAdmin() {
         KeycloakContext context = session.getContext();
+        RealmModel realm = context.getRealm();
+        if (!Config.getAdminRealm().equals(realm.getName())) {
+            throw new NotFoundException();
+        }
         AuthenticationManager.AuthResult auth = new AppAuthManager.BearerTokenAuthenticator(session)
-                .setRealm(context.getRealm())
+                .setRealm(realm)
                 .setConnection(context.getConnection())
                 .setHeaders(context.getRequestHeaders())
                 .authenticate();
         if (auth == null || auth.getToken() == null) {
             throw new NotAuthorizedException("Bearer");
         }
-        AccessToken.Access realmManagement = auth.getToken().getResourceAccess("realm-management");
-        boolean canManageIdp = realmManagement != null
-                && (realmManagement.isUserInRole(AdminRoles.MANAGE_IDENTITY_PROVIDERS)
-                || realmManagement.isUserInRole(AdminRoles.REALM_ADMIN));
-        if (!canManageIdp) {
-            throw new ForbiddenException();
-        }
+        AdminAuth adminAuth = new AdminAuth(realm, auth.getToken(), auth.getUser(), auth.getClient());
+        AdminPermissions.evaluator(session, realm, adminAuth).realm().requireManageIdentityProviders();
     }
 
     /**
@@ -99,7 +108,7 @@ public class SamlEndpointProvider implements RealmResourceProvider {
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
     public List<AttributeConsumingService> setAttributes(List<AttributeConsumingService> attributeServices) {
-        requireRealmManagementAdmin();
+        requireMasterAdmin();
         AttributeConsumingServiceType.setAttributeConsumingServices(attributeServices);
         return attributeServices;
     }
