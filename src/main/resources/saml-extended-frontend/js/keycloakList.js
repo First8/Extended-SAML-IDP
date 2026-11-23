@@ -1,4 +1,3 @@
-var accessToken;
 const keycloak = new Keycloak({
     url: `${ServerUrl}`,
     realm: `${realm}`,
@@ -17,8 +16,7 @@ keycloak
     .init({ onLoad: 'login-required' })
     .then((authenticated) => {
         if (authenticated) {
-            const accessToken = keycloak.token;
-            getAllRealms(accessToken);
+            getAllRealms();
 
             const tokenParsed = keycloak.tokenParsed;
             const realmRoles = tokenParsed.realm_access.roles;

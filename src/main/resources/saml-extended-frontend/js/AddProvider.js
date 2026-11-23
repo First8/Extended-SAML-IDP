@@ -2,9 +2,7 @@ let importClicked = false;
 import_data.addEventListener('click', async (event) => {
     event.preventDefault();
     let alias = alias_input.value;
-    keycloak.updateToken(300).then(async (bool) => {
-        
-        if (bool) {
+    try {
             let isValid = true;
             hasFocused = false;
             if (!alias_input.value) {
@@ -26,13 +24,9 @@ import_data.addEventListener('click', async (event) => {
             
             if (!isValid)
             {return}
-            var newAccessToken = keycloak.token;
-            
-            const checkPluginResponse = await fetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances/${alias}`, {
+
+            const checkPluginResponse = await authFetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances/${alias}`, {
                 method: 'GET',
-                headers: {
-                    'Authorization': `Bearer ${newAccessToken}`
-                }
             });
             
             if (checkPluginResponse.ok) {
@@ -44,10 +38,9 @@ import_data.addEventListener('click', async (event) => {
                 // Add your logic for updating the existing plugin if needed
             } else if (checkPluginResponse.status === 404) {
                 // Plugin not found, add it using a POST request
-                const updatePluginResponse = await fetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/import-config`, {
+                const updatePluginResponse = await authFetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/import-config`, {
                     method: 'POST',
                     headers: {
-                        'Authorization': `Bearer ${newAccessToken}`,
                         'Content-Type': 'application/json',
                     },
                     body: JSON.stringify({
@@ -78,8 +71,12 @@ import_data.addEventListener('click', async (event) => {
                     document.head.appendChild(script);
                 }
                 else{alert("Failed to import data")}
-            }}
-    });
+            }
+    } catch (error) {
+        if (!isLoginSessionEnded(error)) {
+            console.error('Error during the process:', error);
+        }
+    }
 });
 function updateField(fieldName, value) {
     document.getElementById(fieldName).value = value;
@@ -127,30 +124,30 @@ add.addEventListener('click', () => {
         
         const data = JSON.parse(localStorage.getItem('pluginData'));
         
-        keycloak.updateToken(300).then(async (bool) => {
-            if (bool) {
-                var newAccessToken = keycloak.token;
-                var selectedrealm = localStorage.getItem('selectedRealm');
-                
-                const updatePluginResponse = await fetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances`, {
-                    method: 'POST',
-                    headers: {
-                        'Authorization': `Bearer ${newAccessToken}`,
-                        'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify(data),
-                });
-                
-                if (updatePluginResponse.ok) {
-                    alert("Plugin added successfully.");
-                    window.location.href = `${editprovider}`;
-                    localStorage.setItem('pluginData', JSON.stringify(data));
-                    localStorage.setItem('pluginalias', data.alias);
-                    getAllPlugins(newAccessToken, selectedrealm);
-                } else {
-                    console.error('Failed to add plugin:', updatePluginResponse.status, updatePluginResponse.statusText);
-                    alert("Failed to add plugin");
-                }
+        (async () => {
+            var selectedrealm = localStorage.getItem('selectedRealm');
+
+            const updatePluginResponse = await authFetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                },
+                body: JSON.stringify(data),
+            });
+
+            if (updatePluginResponse.ok) {
+                alert("Plugin added successfully.");
+                window.location.href = `${editprovider}`;
+                localStorage.setItem('pluginData', JSON.stringify(data));
+                localStorage.setItem('pluginalias', data.alias);
+                getAllPlugins(selectedrealm);
+            } else {
+                console.error('Failed to add plugin:', updatePluginResponse.status, updatePluginResponse.statusText);
+                alert("Failed to add plugin");
+            }
+        })().catch(error => {
+            if (!isLoginSessionEnded(error)) {
+                console.error('Error during the process:', error);
             }
         });
     } else {
@@ -296,19 +293,10 @@ add.addEventListener('click', () => {
             delete data.config.authnContextDeclRefs;
         }
         
-        // Update token and execute the following code when the token is successfully updated
-        keycloak.updateToken(300).then((bool) => {
-            if (bool) {
-                
-                // Code to be executed after token update
-                var newAccessToken = keycloak.token;
                 var selectedrealm= localStorage.getItem('selectedRealm');
                 // Sending a GET request to check if the plugin exists
-                fetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances/${alias}`, {
+                authFetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances/${alias}`, {
                     method: 'GET',
-                    headers: {
-                        'Authorization': ` Bearer ${newAccessToken}`, // Fix here
-                    },
                 })
                   .then(async checkPluginResponse => {
                       if (checkPluginResponse.ok) {
@@ -317,10 +305,9 @@ add.addEventListener('click', () => {
                           // Add your logic for updating the existing plugin if needed
                       } else if (checkPluginResponse.status === 404) {
                           // Plugin not found, add it using a POST request
-                          const updatePluginResponse = await fetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances`, {
+                          const updatePluginResponse = await authFetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances`, {
                                 method: 'POST',
                                 headers: {
-                                    'Authorization': ` Bearer ${newAccessToken}`, // Fix here
                                     'Content-Type': 'application/json',
                                 },
                                 body: JSON.stringify(data),
@@ -334,7 +321,7 @@ add.addEventListener('click', () => {
                               window.location.href =`${editprovider}`;
                               localStorage.setItem('pluginData', JSON.stringify(data));
                               localStorage.setItem('pluginalias', pluginData.alias);
-                              getAllPlugins(newAccessToken,selectedrealm);
+                              getAllPlugins(selectedrealm);
                           } else {
                               console.error('Failed to add plugin:', updatePluginResponse.status, updatePluginResponse.statusText);
                               alert("Failed to add plugin");
@@ -347,9 +334,8 @@ add.addEventListener('click', () => {
                       }
                   })
                   .catch(error => {
-                      console.error('Error during the process:', error);
+                      if (!isLoginSessionEnded(error)) {
+                          console.error('Error during the process:', error);
+                      }
                   });
-            }
-            
-        });
     }});
