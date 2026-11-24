@@ -1,4 +1,3 @@
-var accessToken;
 const keycloak =new Keycloak({
     url: `${ServerUrl}`,
     realm: `${realm}`,
@@ -16,17 +15,13 @@ keycloak
     .init({ onLoad: 'login-required' })
     .then((authenticated) => {
         if (authenticated) {
-            accessToken = keycloak.token;
             var selectedrealm = localStorage.getItem('selectedRealm');
             //get flow from KEY
             const selectElement_postLoginFlow = document.getElementById('postLoginFlow');
             const selectElement_firstLoginFlow = document.getElementById('firstLoginFlow');
 
-            fetch(`${ServerUrl}/admin/realms/${selectedrealm}/ui-ext/authentication-management/flows`, {
+            authFetch(`${ServerUrl}/admin/realms/${selectedrealm}/ui-ext/authentication-management/flows`, {
                 method: 'GET',
-                headers: {
-                    'Authorization': `Bearer ${accessToken}`,
-                },
             })
                 .then(response => response.json())
                 .then(responseJSON => {
@@ -66,7 +61,9 @@ keycloak
 
                 })
                 .catch(error => {
-                    console.error(error);
+                    if (!isLoginSessionEnded(error)) {
+                        console.error(error);
+                    }
                 });
        
 

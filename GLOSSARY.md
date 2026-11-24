@@ -20,6 +20,10 @@ _Avoid_: full admin, super admin, realm admin
 A user of a tenant realm who holds administrative roles over that tenant realm only.
 _Avoid_: realm admin, realm-management admin, local admin
 
+**Login session**:
+A master admin's sign-in to the admin frontend. It lasts until they log out or it expires, and requests made within it must never fail for authentication reasons.
+_Avoid_: session, token
+
 ## SAML metadata
 
 **Attribute metadata**:
