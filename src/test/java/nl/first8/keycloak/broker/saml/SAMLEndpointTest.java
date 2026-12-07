@@ -7,13 +7,27 @@ import java.lang.reflect.Field;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.NoSuchAlgorithmException;
 import java.security.cert.CertificateException;
+import java.util.Base64;
+import java.util.Calendar;
+import java.util.GregorianCalendar;
+import java.util.List;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
+import javax.xml.datatype.DatatypeFactory;
+import javax.xml.datatype.XMLGregorianCalendar;
 import nl.first8.keycloak.dom.saml.v2.protocol.ResponseType;
 import nl.first8.keycloak.saml.SAMLRequestParser;
 import nl.first8.saml.util.SAMLUtil;
 import org.bouncycastle.operator.OperatorCreationException;
+import org.keycloak.dom.saml.v2.assertion.SubjectConfirmationDataType;
+import org.keycloak.dom.saml.v2.assertion.SubjectConfirmationType;
+import org.keycloak.dom.saml.v2.assertion.SubjectType;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.junit.jupiter.api.AfterEach;
@@ -35,6 +49,8 @@ import org.keycloak.models.KeycloakTransactionManager;
 import org.keycloak.models.KeycloakUriInfo;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.RealmProvider;
+import org.keycloak.protocol.saml.SAMLDecryptionKeysLocator;
+import org.keycloak.saml.common.constants.JBossSAMLURIConstants;
 import org.keycloak.saml.processing.core.saml.v2.common.SAMLDocumentHolder;
 import org.keycloak.saml.validators.ConditionsValidator;
 import org.keycloak.saml.validators.DestinationValidator;
@@ -213,6 +229,261 @@ class SAMLEndpointTest {
     }
 
     /**
+     * EncryptedAssertion wrapping (CVE-2026-2092-class) driven through the FULL postBinding entry
+     * point: postBinding -> execute -> basicChecks -> handleSamlResponse (message signature check)
+     * -> handleLoginResponse. This answers the vendor's challenge directly - it does not skip
+     * handleSamlResponse the way the plaintext-XSW test above does.
+     *
+     * The forged Response is UNSIGNED at the root and contains:
+     *   - an EncryptedAssertion (first) carrying an attacker-chosen NameID, and
+     *   - a validly-signed plaintext decoy assertion (second, NameID = LEGIT_NAMEID).
+     *
+     * The fork's PostBinding.verifySignature does not short-circuit (a ds:Signature is present on
+     * the decoy), so it runs full document-signature validation; XMLSignatureUtil.validate's anti-XSW
+     * guard only counts "Assertion" elements and never sees the EncryptedAssertion, so validation
+     * passes. handleLoginResponse then decrypts the attacker assertion (whose decrypted form is
+     * unsigned) and, because the fork uses containsUnencryptedSignature() instead of upstream's
+     * isMessageFullySigned(), accepts it. Result: authentication as the attacker-chosen identity.
+     *
+     * Only the realm decryption key lookup is stubbed (to the fixture key that the EncryptedAssertion
+     * was encrypted to) and ConditionsValidator is mocked to pass, exactly as in the happy-path tests.
+     * The signature cryptography itself is real - see the untrusted-key negative control below.
+     *
+     * Secure contract: the forged, root-unsigned Response must be REJECTED and no identity must be
+     * authenticated. This FAILS on the vulnerable code (the attacker identity is authenticated) and
+     * PASSES once the message is required to be fully signed.
+     */
+    @Test
+    public void testHandleSamlResponse_encryptedAssertionWrappingIsRejected() throws Exception {
+        String attackerNameId = "ATTACKER-CONTROLLED-99999999";
+        String forgedXml = SAMLUtil.createForgedResponseWithEncryptedAssertion(attackerNameId);
+
+        KeycloakSession session = getMockKeycloakSession();
+        SAMLIdentityProviderConfig config = getMockConfigForEncryptedWrapping(false, true);
+        UserAuthenticationIdentityProvider.AuthenticationCallback callback = getMockAuthenticationCallback();
+        DestinationValidator validator = getMockDestinationValidator();
+
+        SAMLEndpoint endpoint = new SAMLEndpoint(session, mock(SAMLIdentityProvider.class), config, callback, validator);
+        injectContextFields(endpoint, session);
+
+        Response response;
+        try (MockedConstruction<SAMLDecryptionKeysLocator> keys = mockConstruction(SAMLDecryptionKeysLocator.class,
+                        (loc, ctx) -> when(loc.getKeys(any())).thenReturn(List.of(SAMLUtil.TEST_KEY_PAIR.getPrivate())));
+             MockedConstruction<ConditionsValidator> conditions = mockConstruction(ConditionsValidator.class,
+                        (validatorMock, ctx) -> when(validatorMock.isValid()).thenReturn(true))) {
+            response = endpoint.postBinding(null, base64(forgedXml), null, "relayState");
+        }
+
+        // A root-unsigned Response whose only signature is on a decoy assertion must never log anyone in.
+        verify(callback, never()).authenticated(any(BrokeredIdentityContext.class));
+        assertEquals(Response.Status.Family.CLIENT_ERROR, response.getStatusInfo().getFamily());
+    }
+
+    /**
+     * Negative control (mitigating config): the identical forged Response is rejected when
+     * wantAssertionsSigned=true, because the assertion-level gate then requires the consumed
+     * assertion itself to be signed. Shows the bypass depends on the (default) wantAssertionsSigned=false.
+     */
+    @Test
+    public void testHandleSamlResponse_encryptedAssertionWrappingRejectedWhenWantAssertionsSigned() throws Exception {
+        String forgedXml = SAMLUtil.createForgedResponseWithEncryptedAssertion("ATTACKER-CONTROLLED-99999999");
+
+        KeycloakSession session = getMockKeycloakSession();
+        SAMLIdentityProviderConfig config = getMockConfigForEncryptedWrapping(true, true);
+        UserAuthenticationIdentityProvider.AuthenticationCallback callback = getMockAuthenticationCallback();
+        DestinationValidator validator = getMockDestinationValidator();
+
+        SAMLEndpoint endpoint = new SAMLEndpoint(session, mock(SAMLIdentityProvider.class), config, callback, validator);
+        injectContextFields(endpoint, session);
+
+        Response response;
+        try (MockedConstruction<SAMLDecryptionKeysLocator> keys = mockConstruction(SAMLDecryptionKeysLocator.class,
+                        (loc, ctx) -> when(loc.getKeys(any())).thenReturn(List.of(SAMLUtil.TEST_KEY_PAIR.getPrivate())));
+             MockedConstruction<ConditionsValidator> conditions = mockConstruction(ConditionsValidator.class,
+                        (validatorMock, ctx) -> when(validatorMock.isValid()).thenReturn(true))) {
+            response = endpoint.postBinding(null, base64(forgedXml), null, "relayState");
+        }
+
+        verify(callback, never()).authenticated(any(BrokeredIdentityContext.class));
+        assertEquals(Response.Status.Family.CLIENT_ERROR, response.getStatusInfo().getFamily());
+    }
+
+    /**
+     * Negative control (real crypto): the identical forged Response is rejected when the decoy's
+     * signature is checked against a signing cert for a DIFFERENT key. This proves the message-level
+     * signature validation genuinely runs in the positive test (it is not stubbed away) and that the
+     * attack still needs one assertion that validates under a trusted IdP key.
+     */
+    @Test
+    public void testHandleSamlResponse_encryptedAssertionWrappingRejectedWhenDecoySignatureUntrusted() throws Exception {
+        String forgedXml = SAMLUtil.createForgedResponseWithEncryptedAssertion("ATTACKER-CONTROLLED-99999999");
+
+        KeycloakSession session = getMockKeycloakSession();
+        SAMLIdentityProviderConfig config = getMockConfigForEncryptedWrapping(false, false);
+        UserAuthenticationIdentityProvider.AuthenticationCallback callback = getMockAuthenticationCallback();
+        DestinationValidator validator = getMockDestinationValidator();
+
+        SAMLEndpoint endpoint = new SAMLEndpoint(session, mock(SAMLIdentityProvider.class), config, callback, validator);
+        injectContextFields(endpoint, session);
+
+        Response response;
+        try (MockedConstruction<SAMLDecryptionKeysLocator> keys = mockConstruction(SAMLDecryptionKeysLocator.class,
+                        (loc, ctx) -> when(loc.getKeys(any())).thenReturn(List.of(SAMLUtil.TEST_KEY_PAIR.getPrivate())));
+             MockedConstruction<ConditionsValidator> conditions = mockConstruction(ConditionsValidator.class,
+                        (validatorMock, ctx) -> when(validatorMock.isValid()).thenReturn(true))) {
+            response = endpoint.postBinding(null, base64(forgedXml), null, "relayState");
+        }
+
+        verify(callback, never()).authenticated(any(BrokeredIdentityContext.class));
+        assertEquals(Response.Status.Family.CLIENT_ERROR, response.getStatusInfo().getFamily());
+    }
+
+    /*
+     * CVE-2026-1190: the bearer SubjectConfirmationData (NotBefore, NotOnOrAfter, Recipient) must be
+     * validated, as Keycloak 26.6's SAMLEndpoint.validateSubjectConfirmationData does. Each test adds a
+     * SubjectConfirmation to the parsed object model of the signed login-response-valid.xml fixture (the
+     * signed DOM is untouched, so every other check still passes) and expects the response to be rejected.
+     * The mocked auth session carries no SAML_REQUEST_ID_BROKER note, i.e. these are IdP-initiated logins.
+     */
+
+    /**
+     * Without an expected request ID (IdP-initiated SSO), the expiry of the bearer confirmation must still be
+     * enforced - otherwise a captured assertion stays replayable indefinitely.
+     */
+    @Test
+    public void testHandleLoginResponse_idpInitiated_rejectsExpiredBearerSubjectConfirmationData() throws Exception {
+        SubjectConfirmationDataType data = new SubjectConfirmationDataType();
+        data.setNotOnOrAfter(minutesFromNow(-60));
+
+        assertRejectedBySubjectConfirmation(getMockDestinationValidator(), bearerConfirmation(data));
+    }
+
+    @Test
+    public void testHandleLoginResponse_rejectsNotYetValidBearerSubjectConfirmationData() throws Exception {
+        SubjectConfirmationDataType data = new SubjectConfirmationDataType();
+        data.setNotBefore(minutesFromNow(60));
+        data.setNotOnOrAfter(minutesFromNow(65));
+
+        assertRejectedBySubjectConfirmation(getMockDestinationValidator(), bearerConfirmation(data));
+    }
+
+    /**
+     * An assertion confirmed for another SP's ACS URL must not be accepted here. The shared mock accepts
+     * every String pair, so String comparisons (the Recipient check) go to a real DestinationValidator.
+     */
+    @Test
+    public void testHandleLoginResponse_rejectsBearerSubjectConfirmationDataForOtherRecipient() throws Exception {
+        SubjectConfirmationDataType data = new SubjectConfirmationDataType();
+        data.setNotOnOrAfter(minutesFromNow(5));
+        data.setRecipient("https://other-sp.example/acs");
+
+        DestinationValidator realValidator = DestinationValidator.forProtocolMap(null);
+        DestinationValidator destinationValidator = getMockDestinationValidator();
+        when(destinationValidator.validate(anyString(), anyString())).thenAnswer(invocation ->
+                realValidator.validate(invocation.<String>getArgument(0), invocation.<String>getArgument(1)));
+
+        assertRejectedBySubjectConfirmation(destinationValidator, bearerConfirmation(data));
+    }
+
+    /**
+     * The bearer confirmation is the one that must be validated, not simply the first one listed.
+     */
+    @Test
+    public void testHandleLoginResponse_rejectsExpiredBearerSubjectConfirmationListedAfterAnotherMethod() throws Exception {
+        SubjectConfirmationType holderOfKey = new SubjectConfirmationType();
+        holderOfKey.setMethod("urn:oasis:names:tc:SAML:2.0:cm:holder-of-key");
+        holderOfKey.setSubjectConfirmationData(new SubjectConfirmationDataType());
+
+        SubjectConfirmationDataType expired = new SubjectConfirmationDataType();
+        expired.setNotOnOrAfter(minutesFromNow(-60));
+
+        assertRejectedBySubjectConfirmation(getMockDestinationValidator(), holderOfKey, bearerConfirmation(expired));
+    }
+
+    private void assertRejectedBySubjectConfirmation(DestinationValidator destinationValidator,
+                                                     SubjectConfirmationType... confirmations) throws Exception {
+        KeycloakSession session = getMockKeycloakSession();
+        UserAuthenticationIdentityProvider.AuthenticationCallback callback = getMockAuthenticationCallback();
+        EventBuilder event = mock(EventBuilder.class);
+
+        Response response = handleLoginResponse("saml/login-response-valid.xml", session, callback, event, destinationValidator,
+                responseType -> {
+                    SubjectType subject = responseType.getAssertions().get(0).getAssertion().getSubject();
+                    assertNotNull(subject, "Fixture assertion has no Subject");
+                    for (SubjectConfirmationType confirmation : confirmations) {
+                        subject.addConfirmation(confirmation);
+                    }
+                });
+
+        assertEquals(Response.Status.Family.CLIENT_ERROR, response.getStatusInfo().getFamily());
+        verify(callback, never()).authenticated(any(BrokeredIdentityContext.class));
+        verify(event).error(Errors.INVALID_SAML_RESPONSE);
+    }
+
+    private static SubjectConfirmationType bearerConfirmation(SubjectConfirmationDataType data) {
+        SubjectConfirmationType confirmation = new SubjectConfirmationType();
+        confirmation.setMethod(JBossSAMLURIConstants.SUBJECT_CONFIRMATION_BEARER.get());
+        confirmation.setSubjectConfirmationData(data);
+        return confirmation;
+    }
+
+    private static XMLGregorianCalendar minutesFromNow(int minutes) throws Exception {
+        GregorianCalendar calendar = new GregorianCalendar();
+        calendar.add(Calendar.MINUTE, minutes);
+        return DatatypeFactory.newInstance().newXMLGregorianCalendar(calendar);
+    }
+
+    private static String base64(String xml) {
+        return Base64.getEncoder().encodeToString(xml.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Injects the @Context-injected clientConnection and session fields that a real container would
+     * populate; the postBinding entry path reads them (EventBuilder, SSL check, logging).
+     */
+    private void injectContextFields(SAMLEndpoint endpoint, KeycloakSession session) throws IllegalAccessException {
+        for (Field field : endpoint.getClass().getDeclaredFields()) {
+            if (field.getName().equals("clientConnection")) {
+                field.setAccessible(true);
+                field.set(endpoint, getMockClientConnection());
+            } else if (field.getName().equals("session")) {
+                field.setAccessible(true);
+                field.set(endpoint, session);
+            }
+        }
+    }
+
+    /**
+     * Config for the EncryptedAssertion wrapping tests. validateSignature is always on (the realistic
+     * DigiD/eHerkenning setting). wantAssertionsSigned toggles the mitigating assertion-level gate.
+     * trustCorrectKey chooses whether the trusted signing cert matches the key that signed the decoy.
+     */
+    private SAMLIdentityProviderConfig getMockConfigForEncryptedWrapping(boolean wantAssertionsSigned, boolean trustCorrectKey)
+            throws OperatorCreationException, CertificateException {
+        SAMLIdentityProviderConfig config = mock(SAMLIdentityProviderConfig.class);
+        when(config.getAlias()).thenReturn("saml-extended");
+        when(config.isValidateSignature()).thenReturn(true);
+        when(config.isWantAssertionsSigned()).thenReturn(wantAssertionsSigned);
+        when(config.getAllowedClockSkew()).thenReturn(15);
+        when(config.isEnabled()).thenReturn(true);
+        String signingCert = trustCorrectKey
+                ? SAMLUtil.getCorrectPublicKeyCertificateAsBase64()
+                : SAMLUtil.createSelfSignedCertificateAsBase64(freshUnrelatedKeyPair());
+        when(config.getSigningCertificates()).thenReturn(new String[]{signingCert});
+        return config;
+    }
+
+    private static KeyPair freshUnrelatedKeyPair() {
+        try {
+            KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+            kpg.initialize(2048);
+            return kpg.generateKeyPair();
+        } catch (NoSuchAlgorithmException e) {
+            throw new RuntimeException(e); // RSA is always available
+        }
+    }
+
+    /**
      * Feeds a static SAML Response fixture straight into Binding.handleLoginResponse, skipping the
      * message-level signature check in handleSamlResponse so the assertion-level checks are what's tested.
      * The fixtures carry fixed (expired) timestamps, so ConditionsValidator is mocked to always pass.
@@ -220,6 +491,17 @@ class SAMLEndpointTest {
     private Response handleLoginResponse(String fixture, KeycloakSession session,
                                          UserAuthenticationIdentityProvider.AuthenticationCallback callback,
                                          EventBuilder event) throws Exception {
+        return handleLoginResponse(fixture, session, callback, event, getMockDestinationValidator(), responseType -> { });
+    }
+
+    /**
+     * As above, with a custom DestinationValidator and a hook to adjust the parsed ResponseType before it is
+     * handled. Changing the object model leaves the signed DOM (and thus the signature checks) untouched.
+     */
+    private Response handleLoginResponse(String fixture, KeycloakSession session,
+                                         UserAuthenticationIdentityProvider.AuthenticationCallback callback,
+                                         EventBuilder event, DestinationValidator destinationValidator,
+                                         Consumer<ResponseType> adjustResponse) throws Exception {
         byte[] xml;
         try (InputStream in = getClass().getClassLoader().getResourceAsStream(fixture)) {
             assertNotNull(in, "Missing fixture " + fixture);
@@ -228,9 +510,10 @@ class SAMLEndpointTest {
         SAMLDocumentHolder holder = SAMLRequestParser.parseResponseDocument(xml);
         assertNotNull(holder, "Could not parse fixture " + fixture);
         ResponseType responseType = (ResponseType) holder.getSamlObject();
+        adjustResponse.accept(responseType);
 
         SAMLEndpoint endpoint = new SAMLEndpoint(session, mock(SAMLIdentityProvider.class),
-                getMockConfigForLoginResponseFixtures(), callback, getMockDestinationValidator());
+                getMockConfigForLoginResponseFixtures(), callback, destinationValidator);
         // Normally set by Binding.execute(), which this direct call bypasses
         endpoint.event = event;
 

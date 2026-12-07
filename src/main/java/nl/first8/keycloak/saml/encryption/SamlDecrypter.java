@@ -61,9 +61,14 @@ public class SamlDecrypter {
         }
     }
 
-    private static XMLEventReader getXmlEventReader(byte[] decryptedAttribute) throws XMLStreamException {
+    // Package-private so the XXE-hardening can be exercised directly by a unit test.
+    static XMLEventReader getXmlEventReader(byte[] decryptedAttribute) throws XMLStreamException {
         ByteArrayInputStream inputStream = new ByteArrayInputStream(decryptedAttribute);
         XMLInputFactory inputFactory = XMLInputFactory.newInstance();
+        // Harden against XXE / entity-expansion in decrypted, attacker-influenced XML: forbid DTDs
+        // entirely and never resolve external entities.
+        inputFactory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+        inputFactory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
         return inputFactory.createXMLEventReader(inputStream);
     }
 

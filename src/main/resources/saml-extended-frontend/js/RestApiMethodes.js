@@ -1,22 +1,74 @@
-// export let selectedRealm;
-function getAllPlugins(accessToken, selectedRealm) {
+/**
+ * Raised by authFetch once the admin's Login session has ended: the access token could not be
+ * refreshed, or the server rejected the request with 401. The admin has already been alerted, so
+ * callers must not show an error message of their own for it.
+ */
+class LoginSessionEndedError extends Error {
+    constructor() {
+        super('Login session ended');
+        this.name = 'LoginSessionEndedError';
+    }
+}
+window.LoginSessionEndedError = LoginSessionEndedError;
+
+function isLoginSessionEnded(error) {
+    return error instanceof LoginSessionEndedError;
+}
+window.isLoginSessionEnded = isLoginSessionEnded;
+
+let loginSessionEndedAlerted = false;
+
+function loginSessionEnded() {
+    // Several requests can fail together (e.g. Save fires two); alert only once per page.
+    if (!loginSessionEndedAlerted) {
+        loginSessionEndedAlerted = true;
+        alert('Your login session has ended. Copy any unsaved changes, then reload the page to log in again.');
+    }
+    return new LoginSessionEndedError();
+}
+
+/**
+ * fetch() for the admin API: renews the access token when needed and sends the current one, so
+ * requests only fail for authentication reasons once the Login session itself has ended.
+ */
+async function authFetch(url, options = {}) {
+    try {
+        // No argument: keycloak-js refreshes when the token expires within its default of 5 seconds.
+        await keycloak.updateToken();
+    } catch (error) {
+        throw loginSessionEnded();
+    }
+    const response = await fetch(url, {
+        ...options,
+        headers: {
+            ...(options.headers || {}),
+            'Authorization': `Bearer ${keycloak.token}`,
+        },
+    });
+    if (response.status === 401) {
+        throw loginSessionEnded();
+    }
+    return response;
+}
+window.authFetch = authFetch;
+
+function getAllPlugins(selectedRealm) {
     if (selectedRealm) {
-        fetch(`${ServerUrl}/admin/realms/${selectedRealm}/identity-provider/instances`, {
+        authFetch(`${ServerUrl}/admin/realms/${selectedRealm}/identity-provider/instances`, {
             method: 'GET',
-            headers: {
-                'Authorization': ` Bearer ${accessToken}`
-            },
         })
             .then(async response => {
                 if (response.ok) {
                     var plugins = await response.json();
-                    updatePluginList(plugins, accessToken);
+                    updatePluginList(plugins);
                 } else {
                     console.error('Failed to fetch plugins:', response.status, response.statusText);
                 }
             })
             .catch(error => {
-                console.error('Error during the process:', error);
+                if (!isLoginSessionEnded(error)) {
+                    console.error('Error during the process:', error);
+                }
             });
     }
 }
@@ -39,10 +91,10 @@ function handleAttributeServices() {
         addAttributeService(form);
     });
 
-    fetch('/realms/master/samlconfig/pages/data', {
+    authFetch('/realms/master/samlconfig/pages/data', {
         method: 'POST',
         headers: {
-            'Content-Type': 'application/json'
+            'Content-Type': 'application/json',
         },
         body: JSON.stringify(attributeServicesArray)
     })
@@ -51,56 +103,55 @@ function handleAttributeServices() {
             localStorage.setItem('attributeServicesArray', JSON.stringify(attributeServicesArray));
         })
         .catch(error => {
-            console.error('Error:', error);
+            if (!isLoginSessionEnded(error)) {
+                console.error('Error:', error);
+            }
         });
 }
 window.handleAttributeServices=handleAttributeServices;
 
-function getAllRealms(accessToken) {
-    keycloak.updateToken(300).then((bool) => {
-        fetch(`${ServerUrl}/admin/realms`, {
-            method: 'GET',
-            headers: {
-                'Authorization': `Bearer ${accessToken}`
-            },
-        })
-            .then(response => response.json())
-            .then(async responseJSON => {
-                try {
-                    const realms = responseJSON;
-                    const select_realms = document.getElementById('Realms');
-                    while (select_realms.firstChild) {
-                        select_realms.removeChild(select_realms.firstChild);
-                    }
-                    const emptyOption = document.createElement('option');
-                    emptyOption.value = '';  // Set the value to an empty string
-                    emptyOption.text = '';   // Set the text to an empty string
-                    select_realms.add(emptyOption);
-
-                    realms.forEach((realm, index) => {
-                        const optionElement = document.createElement('option');
-                        optionElement.value = realm.realm;
-                        optionElement.text = realm.realm;
-                        select_realms.add(optionElement);
-                    });
-
-                    select_realms.addEventListener('change', function () {
-                        var selectedRealm = select_realms.value;
-                        clearPluginList()
-                        localStorage.setItem('selectedRealm', selectedRealm);
-                        getAllPlugins(accessToken, selectedRealm);
-
-
-                    });
-                    updateSelectedRealm();
-                } catch (error) {
-                    console.error('Error during the process:', error);
+function getAllRealms() {
+    authFetch(`${ServerUrl}/admin/realms`, {
+        method: 'GET',
+    })
+        .then(response => response.json())
+        .then(async responseJSON => {
+            try {
+                const realms = responseJSON;
+                const select_realms = document.getElementById('Realms');
+                while (select_realms.firstChild) {
+                    select_realms.removeChild(select_realms.firstChild);
                 }
-            })
-            .catch(error => {
+                const emptyOption = document.createElement('option');
+                emptyOption.value = '';  // Set the value to an empty string
+                emptyOption.text = '';   // Set the text to an empty string
+                select_realms.add(emptyOption);
+
+                realms.forEach((realm, index) => {
+                    const optionElement = document.createElement('option');
+                    optionElement.value = realm.realm;
+                    optionElement.text = realm.realm;
+                    select_realms.add(optionElement);
+                });
+
+                select_realms.addEventListener('change', function () {
+                    var selectedRealm = select_realms.value;
+                    clearPluginList()
+                    localStorage.setItem('selectedRealm', selectedRealm);
+                    getAllPlugins(selectedRealm);
+
+
+                });
+                updateSelectedRealm();
+            } catch (error) {
                 console.error('Error during the process:', error);
-            });
-    });
+            }
+        })
+        .catch(error => {
+            if (!isLoginSessionEnded(error)) {
+                console.error('Error during the process:', error);
+            }
+        });
 }
 window.getAllRealms = getAllRealms;
 function updateSelectedRealm() {
@@ -116,7 +167,7 @@ function updateSelectedRealm() {
 }
 
 updateSelectedRealm()
-function updatePluginList(plugins, accessToken) {
+function updatePluginList(plugins) {
     // Get the container where the results will be displayed
     var resultsContainer = document.getElementById('resultsContainer');
 
@@ -163,7 +214,9 @@ function updatePluginList(plugins, accessToken) {
                         window.location.href = `${editprovider}`;
                         localStorage.setItem('pluginalias', plugin.alias);
                     } catch (error) {
-                        console.error('Error:', error);
+                        if (!isLoginSessionEnded(error)) {
+                            console.error('Error:', error);
+                        }
                     }
                 });
 
@@ -186,7 +239,7 @@ function updatePluginList(plugins, accessToken) {
                 button.addEventListener('click', function () {
                     if (confirm('Are you sure you want to delete this item?')) {
                         // If confirmation is accepted, execute the deletion
-                        handleDeleteButtonClick(plugin.alias, accessToken);
+                        handleDeleteButtonClick(plugin.alias);
                     }
                 });
                 buttonCell.appendChild(button);
@@ -204,76 +257,50 @@ function updatePluginList(plugins, accessToken) {
     }
 }
 window.updatePluginList = updatePluginList;
-function handleDeleteButtonClick(plugin_alias, accessToken) {
-    keycloak.updateToken(300).then((bool) => {
-        if (bool) {
-            var selectedrealm = localStorage.getItem('selectedRealm');
-            // Assuming you have an API endpoint for deleting plugins
-            var deleteEndpoint = `${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances/${plugin_alias}`;
-            var accessToken = keycloak.token;
-            // Send a DELETE request using Fetch API
-            fetch(deleteEndpoint, {
-                method: 'DELETE',
-                headers: {
-                    'Authorization': `Bearer ${accessToken}`,
-                    'Content-Type': 'application/json',
-                    // You may need to include additional headers, such as authorization headers
-                },
-            })
-                .then(response => {
-                    if (!response.ok) {
-                        throw new Error('Failed to delete plugin');
+function handleDeleteButtonClick(plugin_alias) {
+    var selectedrealm = localStorage.getItem('selectedRealm');
+    var deleteEndpoint = `${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances/${plugin_alias}`;
+    authFetch(deleteEndpoint, {
+        method: 'DELETE',
+        headers: {
+            'Content-Type': 'application/json',
+        },
+    })
+        .then(response => {
+            if (!response.ok) {
+                throw new Error('Failed to delete plugin');
 
-                    }
-                    var resultsContainer = document.getElementById('resultsContainer');
-                    resultsContainer.innerHTML = '';
+            }
+            var resultsContainer = document.getElementById('resultsContainer');
+            resultsContainer.innerHTML = '';
 
-                    getAllPlugins(accessToken, selectedrealm);
-                    alert(` ${plugin_alias} deleted successfully`)
-                    // Optionally update the UI or perform additional actions on success
-                })
-                .catch(error => {
-                    console.error('Error deleting plugin:', error.message);
-                    // Handle the error as needed
-                    alert('Failed to delete plugin. Please try again.');
-                });
-
-        }
-    });
+            getAllPlugins(selectedrealm);
+            alert(` ${plugin_alias} deleted successfully`)
+        })
+        .catch(error => {
+            if (isLoginSessionEnded(error)) {
+                return;
+            }
+            console.error('Error deleting plugin:', error.message);
+            alert('Failed to delete plugin. Please try again.');
+        });
 }
 window.updatePluginList = updatePluginList;
 
 
-function getPluginDetails(alias, accessToken) {
-    return new Promise((resolve, reject) => {
-
-        keycloak.updateToken(300).then((bool) => {
-            if (bool) {
-                var accessToken = keycloak.token;
-                var selectedrealm = localStorage.getItem('selectedRealm');
-                fetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances/${alias}`, {
-                    method: 'GET',
-                    headers: {
-                        'Authorization': `Bearer ${accessToken}`
-                    },
-                })
-                    .then(async response => {
-                        if (response.ok) {
-                            var pluginData = await response.json();
-                            localStorage.setItem('pluginData', JSON.stringify(pluginData));
-                            resolve();
-                        } else {
-                            console.error('Failed to fetch plugin details:', response.status, response.statusText);
-                        }
-                    })
-            } else {
-                console.error("Token is not updated");
-            }
-        })
-
-            .catch(error => {
-                console.error('Error during the process:', error);
-            });
+/**
+ * Stores the provider's details in localStorage. Rejects when they could not be fetched, so the
+ * caller does not navigate to the edit page with stale data.
+ */
+async function getPluginDetails(alias) {
+    var selectedrealm = localStorage.getItem('selectedRealm');
+    const response = await authFetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances/${alias}`, {
+        method: 'GET',
+    });
+    if (!response.ok) {
+        console.error('Failed to fetch plugin details:', response.status, response.statusText);
+        throw new Error(`Failed to fetch plugin details: ${response.status}`);
     }
-    )
+    var pluginData = await response.json();
+    localStorage.setItem('pluginData', JSON.stringify(pluginData));
 }

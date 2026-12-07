@@ -1,9 +1,5 @@
 edit.addEventListener('click', () => {
     handleAttributeServices();
-    keycloak.updateToken(300).then((bool) => {
-        if (bool) {
-            newAccessToken = keycloak.token;
-            
             var authnContextClassRefs = []
             const ClassRefs_inputs = ClassRefs_items.querySelectorAll("input");
             ClassRefs_inputs.forEach(input => {
@@ -151,21 +147,17 @@ edit.addEventListener('click', () => {
             var selectedrealm = localStorage.getItem('selectedRealm');
             if(alias_input.value){
                 // Sending a GET request to check if the plugin exists
-                fetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances/${alias_input.value}`, {
+                authFetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances/${alias_input.value}`, {
                     method: 'GET',
-                    headers: {
-                        'Authorization': `Bearer ${newAccessToken}`,
-                    },
                 })
                   
                   // Handling the response of the GET request
                   .then(async checkPluginResponse => {
                       if (checkPluginResponse.ok) {
                           var pluginData = await checkPluginResponse.json();
-                          const updatePluginResponse = await fetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances/${alias_input.value}`, {
+                          const updatePluginResponse = await authFetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances/${alias_input.value}`, {
                                 method: 'PUT',
                                 headers: {
-                                    'Authorization': `Bearer ${newAccessToken}`,
                                     'Content-Type': 'application/json',
                                 },
                                 body: JSON.stringify(data),
@@ -178,7 +170,7 @@ edit.addEventListener('click', () => {
                           if (updatePluginResponse.status === 204 || updatePluginResponse.status === 201) {
                               console.log("Plugin updated successfully.");
                               alert("Plugin updated successfully.");
-                              getAllPlugins(newAccessToken,selectedrealm);
+                              getAllPlugins(selectedrealm);
                               localStorage.setItem('pluginData', JSON.stringify(data));
                           } else {
                               console.error(`Failed to update/add the plugin. Response: ${updatePluginResponse.statusText}`);
@@ -187,10 +179,9 @@ edit.addEventListener('click', () => {
                           }
                       } else if (checkPluginResponse.status === 404) {
                           // If the status is 404, the plugin does not exist, so send a POST request
-                          return fetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances`, {
+                          return authFetch(`${ServerUrl}/admin/realms/${selectedrealm}/identity-provider/instances`, {
                               method: 'POST',
                               headers: {
-                                  'Authorization': `Bearer ${newAccessToken}`,
                                   'Content-Type': 'application/json',
                               },
                               body: JSON.stringify(data),
@@ -207,8 +198,9 @@ edit.addEventListener('click', () => {
                                 }
                             })
                             .catch(error => {
-                                
-                                console.error('Network error or failed to send request:', error);
+                                if (!isLoginSessionEnded(error)) {
+                                    console.error('Network error or failed to send request:', error);
+                                }
                             });
                           
                           
@@ -230,11 +222,4 @@ edit.addEventListener('click', () => {
                   });
             }else
             {console.log('alias_input does not exist')}
-            
-            // Setting a form element value to an empty string
-            
-        } else {
-            console.log("Token is not updated");
-        }
-    });
 });

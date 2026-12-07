@@ -152,22 +152,6 @@ if (storedData) {
                 attributeServicesDiv.appendChild(newFieldsDiv);
             });
         }
-        if(pluginData.config.attributeConsumingServiceMetadata) {
-            attributeServicesArray = JSON.parse(pluginData.config.attributeConsumingServiceMetadata);
-            fetch('/realms/master/samlconfig/pages/data', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify(attributeServicesArray)
-            })
-              .then(response => response.json())
-              .then(data => {
-              })
-              .catch(error => {
-                  console.error('Error:', error);
-              });}
-        
         var Validating_X509_Certificates=document.getElementById("Validating_X509_Certificates");
         
         if (pluginData.config && pluginData.config.useMetadataDescriptorUrl) {
