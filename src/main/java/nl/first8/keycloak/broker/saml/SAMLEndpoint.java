@@ -58,6 +58,8 @@ import org.keycloak.dom.saml.v2.protocol.ArtifactResponseType;
 import org.keycloak.dom.saml.v2.protocol.LogoutRequestType;
 import org.keycloak.dom.saml.v2.protocol.RequestAbstractType;
 import org.keycloak.dom.saml.v2.protocol.StatusResponseType;
+import org.keycloak.dom.saml.v2.protocol.StatusCodeType;
+import org.keycloak.dom.saml.v2.protocol.StatusType;
 import org.keycloak.events.Details;
 import org.keycloak.events.Errors;
 import org.keycloak.events.EventBuilder;
@@ -102,6 +104,20 @@ import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
 public class SAMLEndpoint {
+    static Response handleUnsuccessfulResponse(UserAuthenticationIdentityProvider.AuthenticationCallback callback,
+                                               IdentityProviderModel identityProviderModel, StatusType status, String message) {
+        StatusCodeType code = status == null ? null : status.getStatusCode();
+        StatusCodeType subcode = code == null ? null : code.getStatusCode();
+        String topLevel = code == null || code.getValue() == null ? "" : code.getValue().toString();
+        String nested = subcode == null || subcode.getValue() == null ? "" : subcode.getValue().toString();
+        if (("urn:oasis:names:tc:SAML:2.0:status:Requester".equals(topLevel)
+                || "urn:oasis:names:tc:SAML:2.0:status:Responder".equals(topLevel))
+                && "urn:oasis:names:tc:SAML:2.0:status:AuthnFailed".equals(nested)) {
+            return callback.cancelled(identityProviderModel);
+        }
+        return callback.error(identityProviderModel, message);
+    }
+
     protected static final Logger logger = Logger.getLogger(SAMLEndpoint.class);
     public static final String SAML_FEDERATED_SESSION_INDEX = "SAML_FEDERATED_SESSION_INDEX";
     @Deprecated // in favor of SAML_FEDERATED_SUBJECT_NAMEID
@@ -441,7 +457,7 @@ public class SAMLEndpoint {
                     String statusMessage = responseType.getStatus() == null || responseType.getStatus().getStatusMessage() == null ? Messages.IDENTITY_PROVIDER_UNEXPECTED_ERROR : responseType.getStatus().getStatusMessage();
                     logger.errorf("Not a successful SamlResponse: %s", statusMessage);
                     var identityProviderModel = session.identityProviders().getByAlias(config.getAlias());
-                    return callback.error(identityProviderModel, statusMessage);
+                    return handleUnsuccessfulResponse(callback, identityProviderModel, responseType.getStatus(), statusMessage);
 
                 }
                 if (responseType.getAssertions() == null || responseType.getAssertions().isEmpty()) {
