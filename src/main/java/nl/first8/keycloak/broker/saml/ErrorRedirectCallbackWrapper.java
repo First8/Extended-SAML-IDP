@@ -50,7 +50,7 @@ public class ErrorRedirectCallbackWrapper implements UserAuthenticationIdentityP
     public Response error(IdentityProviderModel idpConfig, String message) {
         logger.warnf("Error callback intercepted with message: %s", message);
 
-        Response redirect = buildRedirectResponse(determineCallback(message));
+        Response redirect = buildRedirectResponse(config.getErrorCallback());
         if (redirect != null) {
             return redirect;
         }
@@ -67,16 +67,6 @@ public class ErrorRedirectCallbackWrapper implements UserAuthenticationIdentityP
     @Override
     public Response retryLogin(UserAuthenticationIdentityProvider<?> identityProvider, AuthenticationSessionModel authSession) {
         return delegate.retryLogin(identityProvider, authSession);
-    }
-
-    String determineCallback(String message) {
-        if (message != null) {
-            if (message.contains("RequestDenied") || message.contains("denied") || message.contains("Denied")) {
-                return config.getErrorCallback();
-            }
-        }
-        // Default: treat as cancelled (AuthnFailed, cancelled, or unknown)
-        return config.getCancelledCallback();
     }
 
     private Response buildRedirectResponse(String callback) {

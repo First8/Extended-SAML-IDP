@@ -7,7 +7,7 @@ env:
   NEXUS_USERNAME: ${{ secrets.NEXUS_USERNAME }}
   NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
   MAVEN_MIRROR: ${{ secrets.MAVEN_MIRROR }}
-  COMMON_MAVEN_ARGS: "-e -B --settings .github/mvn-settings.xml --fail-at-end"
+  COMMON_MAVEN_ARGS: "-e -B --fail-at-end"
 
 jobs:
   test:
@@ -25,7 +25,13 @@ jobs:
         cache: 'maven'
 
     - name: Run Tests
-      run: ./mvnw $COMMON_MAVEN_ARGS --file pom.xml verify
+      run: |
+        if [ -n "$MAVEN_MIRROR" ]; then
+          set -- --settings .github/mvn-settings.xml
+        else
+          set --
+        fi
+        ./mvnw $COMMON_MAVEN_ARGS "$@" --file pom.xml verify
 
     - name: Publish test results
       if: always()

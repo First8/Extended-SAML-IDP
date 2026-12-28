@@ -16,33 +16,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+
 import javax.xml.crypto.dsig.XMLSignature;
-import javax.xml.namespace.QName;
 
-import jakarta.ws.rs.Consumes;
-import jakarta.ws.rs.FormParam;
-import jakarta.ws.rs.GET;
-import jakarta.ws.rs.POST;
-import jakarta.ws.rs.Path;
-import jakarta.ws.rs.PathParam;
-import jakarta.ws.rs.QueryParam;
-import jakarta.ws.rs.WebApplicationException;
-import jakarta.ws.rs.core.HttpHeaders;
-import jakarta.ws.rs.core.MediaType;
-import jakarta.ws.rs.core.MultivaluedMap;
-import jakarta.ws.rs.core.Response;
-import jakarta.ws.rs.core.UriBuilder;
-import jakarta.ws.rs.core.UriInfo;
-
-import nl.first8.keycloak.dom.saml.v2.assertion.AssertionType;
-import nl.first8.keycloak.dom.saml.v2.assertion.AttributeStatementType;
-import nl.first8.keycloak.dom.saml.v2.protocol.ResponseType;
-import nl.first8.keycloak.protocol.saml.SamlProtocolUtils;
-import nl.first8.keycloak.saml.SAMLRequestParser;
-import nl.first8.keycloak.saml.common.constants.GeneralConstants;
-import nl.first8.keycloak.saml.common.constants.JBossSAMLConstants;
-import nl.first8.keycloak.saml.processing.core.saml.v2.util.AssertionUtil;
-import nl.first8.keycloak.saml.processing.core.util.XMLSignatureUtil;
 import org.jboss.logging.Logger;
 import org.jboss.resteasy.reactive.NoCache;
 import org.keycloak.broker.provider.BrokeredIdentityContext;
@@ -53,11 +29,19 @@ import org.keycloak.common.Profile;
 import org.keycloak.common.VerificationException;
 import org.keycloak.common.util.Base64;
 import org.keycloak.crypto.KeyUse;
-import org.keycloak.dom.saml.v2.assertion.*;
+import org.keycloak.dom.saml.v2.assertion.AttributeType;
+import org.keycloak.dom.saml.v2.assertion.AuthnStatementType;
+import org.keycloak.dom.saml.v2.assertion.EncryptedAssertionType;
+import org.keycloak.dom.saml.v2.assertion.NameIDType;
+import org.keycloak.dom.saml.v2.assertion.SubjectConfirmationDataType;
+import org.keycloak.dom.saml.v2.assertion.SubjectConfirmationType;
+import org.keycloak.dom.saml.v2.assertion.SubjectType;
 import org.keycloak.dom.saml.v2.protocol.ArtifactResponseType;
 import org.keycloak.dom.saml.v2.protocol.LogoutRequestType;
 import org.keycloak.dom.saml.v2.protocol.RequestAbstractType;
+import org.keycloak.dom.saml.v2.protocol.StatusCodeType;
 import org.keycloak.dom.saml.v2.protocol.StatusResponseType;
+import org.keycloak.dom.saml.v2.protocol.StatusType;
 import org.keycloak.events.Details;
 import org.keycloak.events.Errors;
 import org.keycloak.events.EventBuilder;
@@ -65,7 +49,13 @@ import org.keycloak.events.EventType;
 import org.keycloak.keys.PublicKeyLoader;
 import org.keycloak.keys.PublicKeyStorageProvider;
 import org.keycloak.keys.PublicKeyStorageUtils;
-import org.keycloak.models.*;
+import org.keycloak.models.ClientModel;
+import org.keycloak.models.IdentityProviderModel;
+import org.keycloak.models.KeyManager;
+import org.keycloak.models.KeycloakSession;
+import org.keycloak.models.KeycloakUriInfo;
+import org.keycloak.models.RealmModel;
+import org.keycloak.models.UserSessionModel;
 import org.keycloak.protocol.LoginProtocol;
 import org.keycloak.protocol.LoginProtocolFactory;
 import org.keycloak.protocol.saml.SAMLDecryptionKeysLocator;
@@ -97,11 +87,55 @@ import org.keycloak.services.util.CacheControlUtil;
 import org.keycloak.sessions.AuthenticationSessionModel;
 import org.keycloak.util.Booleans;
 import org.keycloak.utils.StringUtil;
-
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
+import jakarta.ws.rs.Consumes;
+import jakarta.ws.rs.FormParam;
+import jakarta.ws.rs.GET;
+import jakarta.ws.rs.POST;
+import jakarta.ws.rs.Path;
+import jakarta.ws.rs.PathParam;
+import jakarta.ws.rs.QueryParam;
+import jakarta.ws.rs.WebApplicationException;
+import jakarta.ws.rs.core.HttpHeaders;
+import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.MultivaluedMap;
+import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.UriBuilder;
+import jakarta.ws.rs.core.UriInfo;
+import nl.first8.keycloak.dom.saml.v2.assertion.AssertionType;
+import nl.first8.keycloak.dom.saml.v2.assertion.AttributeStatementType;
+import nl.first8.keycloak.dom.saml.v2.protocol.ResponseType;
+import nl.first8.keycloak.protocol.saml.SamlProtocolUtils;
+import nl.first8.keycloak.saml.SAMLRequestParser;
+import nl.first8.keycloak.saml.common.constants.GeneralConstants;
+import nl.first8.keycloak.saml.processing.core.saml.v2.util.AssertionUtil;
+import nl.first8.keycloak.saml.processing.core.util.XMLSignatureUtil;
+
 public class SAMLEndpoint {
+    static Response handleUnsuccessfulResponse(UserAuthenticationIdentityProvider.AuthenticationCallback callback,
+                                               IdentityProviderModel identityProviderModel,
+                                               StatusType status,
+                                               String message) {
+        StatusCodeType code = status == null ? null : status.getStatusCode();
+        StatusCodeType subcode = code == null ? null : code.getStatusCode();
+        String topLevel = code == null || code.getValue() == null
+            ? ""
+            : code.getValue().toString();
+        String nested = subcode == null || subcode.getValue() == null 
+            ? ""
+            : subcode.getValue().toString();
+
+        // https://www.logius.nl/onze-dienstverlening/toegang/digid/documentatie/koppelvlakspecificatie-digid-saml-authenticatie
+        if (("urn:oasis:names:tc:SAML:2.0:status:Requester".equals(topLevel)
+                || "urn:oasis:names:tc:SAML:2.0:status:Responder".equals(topLevel))
+                && "urn:oasis:names:tc:SAML:2.0:status:AuthnFailed".equals(nested)) {
+            return callback.cancelled(identityProviderModel);
+        }
+        return callback.error(identityProviderModel, message);
+    }
+
     protected static final Logger logger = Logger.getLogger(SAMLEndpoint.class);
     public static final String SAML_FEDERATED_SESSION_INDEX = "SAML_FEDERATED_SESSION_INDEX";
     @Deprecated // in favor of SAML_FEDERATED_SUBJECT_NAMEID
@@ -441,7 +475,7 @@ public class SAMLEndpoint {
                     String statusMessage = responseType.getStatus() == null || responseType.getStatus().getStatusMessage() == null ? Messages.IDENTITY_PROVIDER_UNEXPECTED_ERROR : responseType.getStatus().getStatusMessage();
                     logger.errorf("Not a successful SamlResponse: %s", statusMessage);
                     var identityProviderModel = session.identityProviders().getByAlias(config.getAlias());
-                    return callback.error(identityProviderModel, statusMessage);
+                    return handleUnsuccessfulResponse(callback, identityProviderModel, responseType.getStatus(), statusMessage);
 
                 }
                 if (responseType.getAssertions() == null || responseType.getAssertions().isEmpty()) {
