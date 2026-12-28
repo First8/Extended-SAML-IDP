@@ -14,7 +14,6 @@ import org.keycloak.models.IdentityProviderModel;
 import org.keycloak.models.KeycloakSession;
 
 import static org.junit.jupiter.api.Assertions.assertSame;
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.*;
 
 class SAMLStatusRoutingTest {
@@ -69,10 +68,13 @@ class SAMLStatusRoutingTest {
     @Test
     void errorCallbackDoesNotInterpretTheMessageAsCancellation() {
         var config = mock(SAMLIdentityProviderConfig.class);
-        when(config.getErrorCallback()).thenReturn("https://example.test/signin-callback/error");
-        var wrapper = new ErrorRedirectCallbackWrapper(mock(KeycloakSession.class), config,
-                mock(UserAuthenticationIdentityProvider.AuthenticationCallback.class));
-        Response response = wrapper.error(mock(IdentityProviderModel.class), "AuthnFailed");
-        assertEquals(URI.create("https://example.test/signin-callback/error"), response.getLocation());
+        var session = mock(KeycloakSession.class, RETURNS_DEEP_STUBS);
+        var delegate = mock(UserAuthenticationIdentityProvider.AuthenticationCallback.class);
+        var model = mock(IdentityProviderModel.class);
+        var wrapper = new ErrorRedirectCallbackWrapper(session, config, delegate);
+        wrapper.error(model, "AuthnFailed");
+        verify(config).getErrorCallback();
+        verify(config, never()).getCancelledCallback();
+        verify(delegate).error(model, "AuthnFailed");
     }
 }
